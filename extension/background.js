@@ -1,20 +1,39 @@
+importScripts("config.js");
+
 console.log("[GetBnBInvoice] Background service worker started.");
 
-const MAX_BATCH_SIZE = 25;
+const { MAX_BATCH_SIZE, STORAGE, DEFAULT_SETTINGS, DOWNLOAD_FOLDER, API } = self.GBNB;
+const BATCH_STATE_KEY = STORAGE.batchState;
+const SETTINGS_KEY = STORAGE.settings;
+
 const DELAY_BETWEEN_RESERVATIONS = 2000;
 const PAGE_LOAD_TIMEOUT = 15000;
 const MAX_RETRIES = 1;
-let abortRequested = false;
 
-// Credit system — update URLs after deploying
-const API_URLS = {
-  useCredit: "https://europe-west1-getbnbinvoice.cloudfunctions.net/useCredit",
-};
+let abortRequested = false;
+// Guards against a second batch being started from a reopened popup while one
+// is still running: two batches would fight over tabs and the debugger.
+let batchRunning = false;
+
+async function getSettings() {
+  const stored = await chrome.storage.local.get(SETTINGS_KEY);
+  return { ...DEFAULT_SETTINGS, ...(stored[SETTINGS_KEY] || {}) };
+}
+
+// The popup is a transient page: it dies whenever the user clicks away, taking
+// any in-memory progress with it. Mirroring progress into storage lets a
+// reopened popup rejoin a batch that is still running in this worker.
+async function setBatchState(patch) {
+  const stored = await chrome.storage.local.get(BATCH_STATE_KEY);
+  const next = { ...(stored[BATCH_STATE_KEY] || {}), ...patch };
+  await chrome.storage.local.set({ [BATCH_STATE_KEY]: next });
+  return next;
+}
 
 async function useCredit(reservationCode) {
-  const { licenseKey } = await chrome.storage.local.get("licenseKey");
+  const { licenseKey } = await chrome.storage.local.get(STORAGE.licenseKey);
   if (!licenseKey) throw new Error("no_license");
-  const res = await fetch(API_URLS.useCredit, {
+  const res = await fetch(API.useCredit, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ key: licenseKey, reservation_code: reservationCode }),
@@ -35,10 +54,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message.action === "batchDownload") {
+    if (batchRunning) {
+      sendResponse({ success: false, error: "A download is already running" });
+      return true;
+    }
     abortRequested = false;
+    batchRunning = true;
     handleBatchDownload(message.codes, message.domain)
       .then(result => sendResponse(result))
-      .catch(err => sendResponse({ success: false, error: err.message }));
+      .catch(err => sendResponse({ success: false, error: err.message }))
+      .finally(() => { batchRunning = false; });
     return true;
   }
   if (message.action === "abortBatch") {
@@ -46,6 +71,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ success: true });
     return true;
   }
+  // The popup asks this instead of trusting the stored flag: if the worker was
+  // restarted mid-batch, the storage still says "running" but nothing is.
+  if (message.action === "batchStatus") {
+    sendResponse({ running: batchRunning });
+    return true;
+  }
+  return false;
 });
 
 // --- Batch download ---
@@ -55,20 +87,25 @@ async function handleBatchDownload(codes, domain) {
     codes = codes.slice(0, MAX_BATCH_SIZE);
   }
 
+  const settings = await getSettings();
   const total = codes.length;
   const results = [];
+  const creditFailures = [];
+
+  await chrome.storage.local.set({
+    [BATCH_STATE_KEY]: {
+      running: true,
+      total,
+      current: 0,
+      code: null,
+      succeeded: 0,
+      failed: 0,
+      errors: [],
+    },
+  });
 
   for (let i = 0; i < total; i++) {
     const code = codes[i];
-
-    // Notify popup of progress
-    notifyPopup({
-      action: "progress",
-      current: i + 1,
-      total,
-      code,
-      status: "downloading",
-    });
 
     if (abortRequested) {
       console.log(`[GetBnBInvoice] Batch aborted at reservation ${i + 1} of ${total}`);
@@ -76,11 +113,20 @@ async function handleBatchDownload(codes, domain) {
       break;
     }
 
+    notifyPopup({
+      action: "progress",
+      current: i + 1,
+      total,
+      code,
+      status: "downloading",
+    });
+    await setBatchState({ current: i + 1, code });
+
     // Try with retry
     let result;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       try {
-        result = await handlePrintToPDF(code, domain);
+        result = await handlePrintToPDF(code, domain, settings);
         break;
       } catch (err) {
         if (attempt < MAX_RETRIES) {
@@ -102,21 +148,31 @@ async function handleBatchDownload(codes, domain) {
           // Download succeeded but can't deduct — still count it (user got a freebie)
           results.push({ code, ...result });
           const succeeded = results.filter((r) => r.success).length;
-          notifyPopup({
-            action: "batchComplete",
+          const summary = {
             total,
             succeeded,
             failed: 0,
             errors: [],
             error: `Out of credits after ${i + 1} of ${total} reservations`,
-          });
+          };
+          notifyPopup({ action: "batchComplete", ...summary });
+          await setBatchState({ running: false, finishedAt: Date.now(), ...summary });
           return { success: true, total: i + 1, succeeded, failed: 0, results };
         }
-        // Other credit errors — download succeeded, log warning but count as success
+        // The download already happened, so the user keeps the file — but a
+        // silent failure here means credits are consumed by nobody. Record it
+        // so the run reports it instead of swallowing it.
         console.warn(`[GetBnBInvoice] Credit deduction failed for ${code}: ${creditErr.message}`);
+        creditFailures.push(`${code}: ${creditErr.message}`);
       }
     }
     results.push({ code, ...result });
+
+    await setBatchState({
+      succeeded: results.filter(r => r.success).length,
+      failed: results.filter(r => !r.success).length,
+      creditFailures: creditFailures.length,
+    });
 
     // Delay between reservations (except after the last one)
     if (i < total - 1) {
@@ -126,21 +182,32 @@ async function handleBatchDownload(codes, domain) {
 
   const succeeded = results.filter(r => r.success).length;
   const failed = results.filter(r => !r.success).length;
-
-  notifyPopup({
-    action: "batchComplete",
+  const summary = {
     total: results.length,
     succeeded,
     failed,
     errors: results.filter(r => !r.success).map(r => `${r.code}: ${r.error}`),
-  });
+    creditFailures,
+    cancelled: abortRequested,
+  };
+  if (creditFailures.length) {
+    console.warn(
+      `[GetBnBInvoice] ${creditFailures.length} of ${results.length} downloads were not billed:`,
+      creditFailures
+    );
+  }
 
-  return { success: true, total: results.length, succeeded, failed, results };
+  notifyPopup({ action: "batchComplete", ...summary });
+  await setBatchState({ running: false, finishedAt: Date.now(), ...summary });
+
+  return { success: true, ...summary, results };
 }
 
 // --- Single reservation download ---
 
-async function handlePrintToPDF(code, domain) {
+async function handlePrintToPDF(code, domain, settings) {
+  const resolved = settings || (await getSettings());
+
   // Plain /hosting/reservations/details/<code> now redirects to the new
   // /hosting/stay/<code> panel, which prints the guest profile rather than the
   // booking. legacy_hrd=true keeps the old printable detail page, which carries
@@ -156,15 +223,18 @@ async function handlePrintToPDF(code, domain) {
     await waitForTabLoad(tab.id);
     await sleep(3000);
 
-    // 1. Print reservation receipt
-    const receiptPdf = await capturePageAsPDF(tab.id);
-    const receiptFilename = `Reservation_${code}.pdf`;
-    await downloadPDF(receiptPdf, receiptFilename);
-    console.log(`[GetBnBInvoice] Downloaded: ${receiptFilename}`);
+    const files = [];
 
-    // 2. Find VAT invoice link(s) on the detail page
+    if (resolved.downloadReservationDetails) {
+      const receiptPdf = await capturePageAsPDF(tab.id);
+      const receiptFilename = `${DOWNLOAD_FOLDER}/Reservation_${code}.pdf`;
+      await downloadPDF(receiptPdf, receiptFilename);
+      files.push(receiptFilename);
+      console.log(`[GetBnBInvoice] Downloaded: ${receiptFilename}`);
+    }
+
+    // Find VAT invoice link(s) on the detail page
     const invoiceLinks = await findInvoiceLinks(tab.id);
-    const invoiceFilenames = [];
 
     if (invoiceLinks.length === 0) {
       console.log(`[GetBnBInvoice] No VAT invoices found for ${code}`);
@@ -180,16 +250,18 @@ async function handlePrintToPDF(code, domain) {
 
       const invoicePdf = await capturePageAsPDF(tab.id);
       const suffix = invoiceLinks.length > 1 ? `_${i + 1}` : "";
-      const invoiceFilename = `VAT_Invoice_${code}${suffix}.pdf`;
+      const invoiceFilename = `${DOWNLOAD_FOLDER}/VAT_Invoice_${code}${suffix}.pdf`;
       await downloadPDF(invoicePdf, invoiceFilename);
-      invoiceFilenames.push(invoiceFilename);
+      files.push(invoiceFilename);
       console.log(`[GetBnBInvoice] Downloaded: ${invoiceFilename}`);
     }
 
     await chrome.tabs.remove(tab.id);
 
-    const allFiles = [receiptFilename, ...invoiceFilenames];
-    return { success: true, files: allFiles, invoiceCount: invoiceLinks.length };
+    if (files.length === 0) {
+      return { success: false, error: "No documents found for this reservation" };
+    }
+    return { success: true, files, invoiceCount: invoiceLinks.length };
   } catch (err) {
     console.error(`[GetBnBInvoice] Error processing ${code}:`, err);
     // Clean up
@@ -203,20 +275,25 @@ async function handlePrintToPDF(code, domain) {
 
 async function capturePageAsPDF(tabId) {
   await chrome.debugger.attach({ tabId }, "1.3");
-  const result = await chrome.debugger.sendCommand(
-    { tabId },
-    "Page.printToPDF",
-    {
-      printBackground: true,
-      preferCSSPageSize: true,
-      marginTop: 0.4,
-      marginBottom: 0.4,
-      marginLeft: 0.4,
-      marginRight: 0.4,
-    }
-  );
-  await chrome.debugger.detach({ tabId });
-  return result.data;
+  try {
+    const result = await chrome.debugger.sendCommand(
+      { tabId },
+      "Page.printToPDF",
+      {
+        printBackground: true,
+        preferCSSPageSize: true,
+        marginTop: 0.4,
+        marginBottom: 0.4,
+        marginLeft: 0.4,
+        marginRight: 0.4,
+      }
+    );
+    return result.data;
+  } finally {
+    // Always detach: a stranded debugger session keeps the yellow banner up and
+    // blocks the next attach on this tab.
+    try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+  }
 }
 
 async function downloadPDF(base64Data, filename) {

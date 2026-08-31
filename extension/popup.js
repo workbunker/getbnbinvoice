@@ -1,13 +1,32 @@
-const MAX_BATCH_SIZE = 25;
+// Shared with the service worker — see config.js, loaded before this script.
+const { API: API_URLS, MAX_BATCH_SIZE, STORAGE, DEFAULT_SETTINGS } = window.GBNB;
+const SETTINGS_KEY = STORAGE.settings;
+const BATCH_STATE_KEY = STORAGE.batchState;
 
-// Cloud Functions URLs — update after deploying
-const API_URLS = {
-  checkCredit: "https://europe-west1-getbnbinvoice.cloudfunctions.net/checkCredit",
-};
+// Rough per-reservation cost, used only to warn before a long run: one page
+// load plus one invoice, or two page loads when details are included.
+const SECONDS_PER_RESERVATION = 6;
+const SECONDS_PER_RESERVATION_WITH_DETAILS = 10;
+
+const RESERVATIONS_URL = /airbnb\.[a-z.]+\/hosting\/reservations/;
+
+// How long after a batch ends we still surface its result when the popup is
+// reopened. Long enough to catch someone coming back to check, short enough not
+// to greet them with yesterday's run.
+const RECENT_BATCH_MS = 10 * 60 * 1000;
+
+const el = (id) => document.getElementById(id);
+
+// Reservations currently listed in the popup — one page's worth until the user
+// collects the rest.
+let reservations = [];
+let settings = { ...DEFAULT_SETTINGS };
+let collecting = false;
+
+// --- API ---
 
 async function apiCall(endpoint, body) {
-  const url = API_URLS[endpoint];
-  const res = await fetch(url, {
+  const res = await fetch(API_URLS[endpoint], {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -16,66 +35,50 @@ async function apiCall(endpoint, body) {
   return res.json();
 }
 
-// --- License & Credits ---
+// --- Settings ---
 
-async function init() {
-  const { licenseKey } = await chrome.storage.local.get("licenseKey");
+async function loadSettings() {
+  const stored = await chrome.storage.local.get(SETTINGS_KEY);
+  settings = { ...DEFAULT_SETTINGS, ...(stored[SETTINGS_KEY] || {}) };
+  return settings;
+}
 
-  if (!licenseKey) {
-    document.getElementById("loading").style.display = "none";
-    document.getElementById("intro").style.display = "block";
-    setupIntro();
-    return;
-  }
+async function saveSettings() {
+  await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+}
 
-  // Check credits
-  try {
-    const result = await apiCall("checkCredit", { key: licenseKey });
-    if (result.error === "invalid_key") {
-      await chrome.storage.local.remove("licenseKey");
-      document.getElementById("loading").style.display = "none";
-      document.getElementById("intro").style.display = "block";
-      setupIntro();
-      return;
-    }
-    updateCreditBadge(result.remaining);
-    if (result.remaining <= 0) {
-      document.getElementById("loading").style.display = "none";
-      document.getElementById("no-credits").style.display = "block";
-      return;
-    }
+// --- Screens ---
 
-  } catch (e) {
-    // API error — continue, credits checked at download time
-    console.error("[GetBnBInvoice] Credit check failed:", e);
-  }
+const SCREENS = ["loading", "intro", "no-credits", "not-on-airbnb", "reservations-area"];
 
-  checkPageAndRender();
+function showScreen(id) {
+  SCREENS.forEach((name) => {
+    const node = el(name);
+    if (node) node.style.display = name === id ? "block" : "none";
+  });
 }
 
 function updateCreditBadge(count) {
-  const badge = document.getElementById("credit-badge");
-  document.getElementById("credit-count").textContent = count;
-  badge.style.display = "flex";
+  el("credit-count").textContent = count;
+  el("credit-badge").style.display = "flex";
 }
 
-function setupIntro() {
-  const haveKeyBtn = document.getElementById("have-key-btn");
-  const keyArea = document.getElementById("key-area");
+// --- License ---
 
+function setupIntro() {
+  const haveKeyBtn = el("have-key-btn");
   haveKeyBtn.addEventListener("click", () => {
     haveKeyBtn.style.display = "none";
-    keyArea.style.display = "block";
-    document.getElementById("key-input").focus();
+    el("key-area").style.display = "block";
+    el("key-input").focus();
   });
-
-  document.getElementById("activate-btn").addEventListener("click", handleActivateKey);
+  el("activate-btn").addEventListener("click", handleActivateKey);
 }
 
 async function handleActivateKey() {
-  const btn = document.getElementById("activate-btn");
-  const errorEl = document.getElementById("key-error");
-  const key = document.getElementById("key-input").value.trim().toUpperCase();
+  const btn = el("activate-btn");
+  const errorEl = el("key-error");
+  const key = el("key-input").value.trim().toUpperCase();
 
   if (!key || !key.startsWith("GBNB-")) {
     errorEl.textContent = "Invalid key format (GBNB-XXXX-XXXX-XXXX).";
@@ -94,8 +97,9 @@ async function handleActivateKey() {
       errorEl.textContent = "Invalid license key.";
       errorEl.style.display = "block";
     } else {
-      await chrome.storage.local.set({ licenseKey: key });
+      await chrome.storage.local.set({ [STORAGE.licenseKey]: key });
       location.reload();
+      return;
     }
   } catch (e) {
     errorEl.textContent = "Network error. Please try again.";
@@ -106,227 +110,465 @@ async function handleActivateKey() {
   btn.innerHTML = btnOriginal;
 }
 
-// --- Reservations ---
+// --- Talking to the page ---
 
 // The content script is only injected on page load. If the Airbnb tab was
-// already open when the extension was installed or reloaded, sendMessage
-// fails — inject it on demand and retry before giving up.
-async function getReservations(tabId) {
+// already open when the extension was installed or reloaded — or the user
+// navigated there within the SPA — sendMessage fails, so inject on demand.
+async function askPage(message) {
+  const tabId = await activeTabId();
   try {
-    const response = await chrome.tabs.sendMessage(tabId, { action: "getReservations" });
-    return response.reservations || [];
+    return await chrome.tabs.sendMessage(tabId, message);
   } catch (_) {
     await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
-    const response = await chrome.tabs.sendMessage(tabId, { action: "getReservations" });
-    return response.reservations || [];
+    return chrome.tabs.sendMessage(tabId, message);
   }
 }
 
-async function checkPageAndRender() {
-  const loading = document.getElementById("loading");
-  const notOnAirbnb = document.getElementById("not-on-airbnb");
-  const reservationsArea = document.getElementById("reservations-area");
-  const status = document.getElementById("status");
-  const list = document.getElementById("reservation-list");
+async function activeTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab;
+}
+
+async function activeTabId() {
+  return (await activeTab()).id;
+}
+
+// --- Rendering the list ---
+
+function renderReservations(list) {
+  const container = el("reservation-list");
+  container.textContent = "";
+
+  list.forEach((r) => {
+    const item = document.createElement("div");
+    item.className = "reservation-item";
+
+    const label = document.createElement("label");
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = true;
+    checkbox.value = r.code;
+    label.appendChild(checkbox);
+
+    // Build with textContent, never innerHTML: guest names come from Airbnb's
+    // DOM and would otherwise be injected straight into the popup.
+    [
+      ["code", r.code],
+      ["checkin", r.checkin || ""],
+      ["guest", r.guest || ""],
+      ["amount", r.amount || ""],
+    ].forEach(([cls, value]) => {
+      const span = document.createElement("span");
+      span.className = cls;
+      span.textContent = value;
+      label.appendChild(span);
+    });
+
+    item.appendChild(label);
+    container.appendChild(item);
+  });
+
+  updateDownloadButton();
+}
+
+function setStatus(text) {
+  el("status").textContent = text;
+}
+
+function checkedCodes() {
+  return [...el("reservation-list").querySelectorAll('input[type="checkbox"]:checked')]
+    .map((cb) => cb.value);
+}
+
+function formatDuration(seconds) {
+  if (seconds < 90) return `${Math.round(seconds)}s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h${String(minutes % 60).padStart(2, "0")}`;
+}
+
+function estimateSeconds(count) {
+  const per = settings.downloadReservationDetails
+    ? SECONDS_PER_RESERVATION_WITH_DETAILS
+    : SECONDS_PER_RESERVATION;
+  return count * per;
+}
+
+function updateDownloadButton() {
+  const btn = el("download-btn");
+  const textEl = btn.querySelector(".btn-text");
+  const count = checkedCodes().length;
+
+  if (count === 0) {
+    textEl.textContent = "Download selected";
+    btn.disabled = true;
+    return;
+  }
+
+  const capped = Math.min(count, MAX_BATCH_SIZE);
+  const suffix = ` · ~${formatDuration(estimateSeconds(capped))}`;
+  textEl.textContent =
+    count > MAX_BATCH_SIZE
+      ? `Download first ${MAX_BATCH_SIZE} of ${count}${suffix}`
+      : `Download ${count} selected${suffix}`;
+  btn.disabled = collecting;
+}
+
+// --- Collecting across pages ---
+
+function renderPaginationBar(pagination) {
+  const bar = el("pagination-bar");
+  const loaded = reservations.length;
+
+  // Everything the filter returned is already listed — no part/whole to explain.
+  if (!pagination || !pagination.hasMore) {
+    bar.style.display = "none";
+    setStatus(`${loaded} ${loaded === 1 ? "reservation" : "reservations"}`);
+    return;
+  }
+
+  // Otherwise the popup is showing one page out of several, and the two numbers
+  // are meaningless unless we say which is the part and which is the whole.
+  setStatus(`Showing ${loaded} of ~${pagination.estimatedTotal}`);
+  el("pagination-text").textContent =
+    `This is page ${pagination.currentPage} of ${pagination.lastPage}. Load the rest to select across all of them.`;
+  el("collect-all-btn").textContent = `Load all ${pagination.lastPage} pages`;
+  bar.style.display = "flex";
+}
+
+async function collectAllPages() {
+  collecting = true;
+  el("pagination-bar").style.display = "none";
+  el("collect-progress").style.display = "flex";
+  el("collect-progress-text").textContent = "Reading page 1...";
+  updateDownloadButton();
 
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-
-    if (!tab.url || !tab.url.match(/airbnb\.(pt|com)\/hosting\/reservations/)) {
-      loading.style.display = "none";
-      notOnAirbnb.style.display = "block";
-      return;
+    const result = await askPage({ action: "collectAllPages" });
+    if (result?.reservations?.length) {
+      reservations = result.reservations;
+      renderReservations(reservations);
     }
-
-    const reservations = await getReservations(tab.id);
-
-    loading.style.display = "none";
-
-    if (reservations.length === 0) {
-      notOnAirbnb.style.display = "block";
-      notOnAirbnb.querySelector(".hint").textContent = "No reservations found on this page.";
-      return;
-    }
-
-    reservationsArea.style.display = "block";
-    status.textContent = `Found ${reservations.length} reservations`;
-
-    reservations.forEach((r) => {
-      const item = document.createElement("div");
-      item.className = "reservation-item";
-      item.innerHTML = `
-        <label>
-          <input type="checkbox" checked value="${r.code}">
-          <span class="code">${r.code}</span>
-          <span class="checkin">${r.checkin || ""}</span>
-          <span class="guest">${r.guest || ""}</span>
-          <span class="amount">${r.amount || ""}</span>
-        </label>
-      `;
-      list.appendChild(item);
-    });
-
-    document.getElementById("select-all-btn").addEventListener("click", () => {
-      list.querySelectorAll('input[type="checkbox"]').forEach((cb) => (cb.checked = true));
-      updateDownloadButton();
-    });
-    document.getElementById("deselect-all-btn").addEventListener("click", () => {
-      list.querySelectorAll('input[type="checkbox"]').forEach((cb) => (cb.checked = false));
-      updateDownloadButton();
-    });
-
-    const downloadBtn = document.getElementById("download-btn");
-    const progressArea = document.getElementById("progress-area");
-    const progressBar = document.getElementById("progress-bar");
-    const progress = document.getElementById("progress");
-
-    function updateDownloadButton() {
-      const count = list.querySelectorAll('input[type="checkbox"]:checked').length;
-      const textEl = downloadBtn.querySelector(".btn-text");
-      if (count === 0) {
-        textEl.textContent = "Download selected";
-        downloadBtn.disabled = true;
-      } else if (count > MAX_BATCH_SIZE) {
-        textEl.textContent = `Download first ${MAX_BATCH_SIZE} of ${count} selected`;
-        downloadBtn.disabled = false;
-      } else {
-        textEl.textContent = `Download ${count} selected`;
-        downloadBtn.disabled = false;
-      }
-    }
-    updateDownloadButton();
-
-    const cancelBtn = document.getElementById("cancel-btn");
-
-    downloadBtn.addEventListener("click", async () => {
-      const checked = list.querySelectorAll('input[type="checkbox"]:checked');
-      if (checked.length === 0) return;
-
-      const codes = Array.from(checked).map((cb) => cb.value).slice(0, MAX_BATCH_SIZE);
-
-      // Check credits before starting
-      downloadBtn.disabled = true;
-      downloadBtn.querySelector(".btn-text").textContent = "Checking credits...";
-      const { licenseKey } = await chrome.storage.local.get("licenseKey");
-      if (licenseKey) {
-        try {
-          const creditResult = await apiCall("checkCredit", { key: licenseKey });
-          if (creditResult.remaining <= 0) {
-            showCreditWarning(0, codes.length);
-            return;
-          }
-          if (creditResult.remaining < codes.length) {
-            showCreditWarning(creditResult.remaining, codes.length);
-            return;
-          }
-        } catch (_) {
-          // Credit check failed — proceed anyway, will be caught at download time
-        }
-      }
-
-      downloadBtn.disabled = false;
-      updateDownloadButton();
-      startBatchDownload(codes);
-    });
-
-    function showCreditWarning(remaining, selected) {
-      const warning = document.getElementById("credit-warning");
-      const msg = document.getElementById("credit-warning-msg");
-      if (remaining <= 0) {
-        msg.textContent = "You have no credits left. Please purchase more to continue.";
-      } else {
-        msg.textContent = `You have ${remaining} credits but selected ${selected} reservations. Please deselect ${selected - remaining} reservations to continue.`;
-      }
-      warning.style.display = "flex";
-      downloadBtn.disabled = false;
-      updateDownloadButton();
-    }
-
-    function hideCreditWarning() {
-      document.getElementById("credit-warning").style.display = "none";
-    }
-
-    list.addEventListener("change", () => {
-      hideCreditWarning();
-      updateDownloadButton();
-    });
-
-    async function startBatchDownload(codes) {
-      hideCreditWarning();
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      const domain = new URL(activeTab.url).hostname;
-
-      downloadBtn.style.display = "none";
-      cancelBtn.style.display = "flex";
-      progressArea.style.display = "block";
-      progress.textContent = `Starting... (0 of ${codes.length})`;
-      progressBar.style.width = "0%";
-      progressBar.classList.add("animating");
-      progressBar.classList.remove("complete");
-
-      const progressListener = (message) => {
-        if (message.action === "progress") {
-          const pct = Math.round((message.current / message.total) * 100);
-          progressBar.style.width = `${pct}%`;
-          if (message.status === "cancelled") {
-            progress.textContent = `Cancelled after ${message.current} of ${message.total}`;
-          } else {
-            progress.textContent = `Processing ${message.code} (${message.current} of ${message.total})`;
-          }
-        }
-        if (message.action === "creditUpdate") {
-          updateCreditBadge(message.remaining);
-        }
-        if (message.action === "batchComplete") {
-          progressBar.style.width = "100%";
-          progressBar.classList.remove("animating");
-          progressBar.classList.add("complete");
-          document.getElementById("dont-close-warning").style.display = "none";
-          if (message.error) {
-            progress.innerHTML = `Stopped: ${message.error} (${message.succeeded} of ${message.total} completed)`;
-          } else if (message.failed > 0) {
-            progress.innerHTML = `Done! ${message.succeeded} succeeded, ${message.failed} failed.<br><span class="error-detail">${message.errors.join("<br>")}</span>`;
-          } else {
-            progress.textContent = `Done! ${message.succeeded} downloaded.`;
-          }
-        }
-      };
-      chrome.runtime.onMessage.addListener(progressListener);
-
-      const result = await chrome.runtime.sendMessage({
-        action: "batchDownload",
-        codes,
-        domain,
-      });
-
-      chrome.runtime.onMessage.removeListener(progressListener);
-
-      if (!result.success) {
-        progress.textContent = `Error: ${result.error}`;
-      }
-
-      resetButtons();
-    }
-
-    cancelBtn.addEventListener("click", async () => {
-      cancelBtn.disabled = true;
-      cancelBtn.querySelector(".btn-text").textContent = "Cancelling...";
-      await chrome.runtime.sendMessage({ action: "abortBatch" });
-    });
-
-    function resetButtons() {
-      cancelBtn.style.display = "none";
-      cancelBtn.disabled = false;
-      cancelBtn.querySelector(".btn-text").textContent = "Cancel";
-      downloadBtn.style.display = "flex";
-      updateDownloadButton();
+    if (result?.error) {
+      setStatus(`Stopped after ${result.pagesRead} pages — ${result.error}`);
+    } else if (result?.aborted) {
+      setStatus(`Stopped at ${reservations.length} reservations (${result.pagesRead} pages read)`);
+    } else {
+      setStatus(`All ${reservations.length} reservations loaded`);
     }
   } catch (err) {
-    loading.style.display = "none";
-    notOnAirbnb.style.display = "block";
-    notOnAirbnb.querySelector(".hint").textContent =
+    setStatus("Couldn't read the other pages. Try reloading the page.");
+    console.error("[GetBnBInvoice]", err);
+  } finally {
+    collecting = false;
+    el("collect-progress").style.display = "none";
+    updateDownloadButton();
+  }
+}
+
+// --- Batch download ---
+
+function showBatchRunning(state) {
+  el("download-btn").style.display = "none";
+  el("cancel-btn").style.display = "flex";
+  el("progress-area").style.display = "block";
+  el("keep-going-note").style.display = "flex";
+
+  const bar = el("progress-bar");
+  bar.classList.add("animating");
+  bar.classList.remove("complete");
+
+  if (state) applyProgress(state.current, state.total, state.code);
+}
+
+function applyProgress(current, total, code) {
+  const pct = total ? Math.round((current / total) * 100) : 0;
+  el("progress-bar").style.width = `${pct}%`;
+  el("progress").textContent = code
+    ? `Processing ${code} (${current} of ${total})`
+    : `Starting... (0 of ${total})`;
+}
+
+function showBatchComplete(summary) {
+  const bar = el("progress-bar");
+  bar.style.width = "100%";
+  bar.classList.remove("animating");
+  bar.classList.add("complete");
+  el("keep-going-note").style.display = "none";
+  el("progress-area").style.display = "block";
+
+  const progress = el("progress");
+  progress.textContent = "";
+
+  if (summary.error) {
+    progress.textContent =
+      `Stopped: ${summary.error} (${summary.succeeded} of ${summary.total} completed)`;
+  } else if (summary.cancelled) {
+    progress.textContent = `Cancelled. ${summary.succeeded} downloaded.`;
+  } else if (summary.failed > 0) {
+    progress.textContent = `Done! ${summary.succeeded} succeeded, ${summary.failed} failed.`;
+    const detail = document.createElement("span");
+    detail.className = "error-detail";
+    detail.textContent = (summary.errors || []).join(" · ");
+    progress.appendChild(document.createElement("br"));
+    progress.appendChild(detail);
+  } else {
+    progress.textContent = `Done! ${summary.succeeded} downloaded.`;
+  }
+
+  // Downloads that never got billed would otherwise pass unnoticed.
+  const unbilled = summary.creditFailures?.length || 0;
+  if (unbilled > 0) {
+    const note = document.createElement("span");
+    note.className = "error-detail";
+    note.textContent = `${unbilled} download${unbilled === 1 ? "" : "s"} could not be billed — check the service worker console.`;
+    progress.appendChild(document.createElement("br"));
+    progress.appendChild(note);
+  }
+
+  resetButtons();
+}
+
+function resetButtons() {
+  const cancelBtn = el("cancel-btn");
+  cancelBtn.style.display = "none";
+  cancelBtn.disabled = false;
+  cancelBtn.querySelector(".btn-text").textContent = "Cancel";
+  el("download-btn").style.display = "flex";
+  updateDownloadButton();
+}
+
+function showCreditWarning(remaining, selected) {
+  el("credit-warning-msg").textContent =
+    remaining <= 0
+      ? "You have no credits left. Please purchase more to continue."
+      : `You have ${remaining} credits but selected ${selected} reservations. Deselect ${selected - remaining} to continue.`;
+  el("credit-warning").style.display = "flex";
+  updateDownloadButton();
+}
+
+async function startDownload() {
+  const codes = checkedCodes().slice(0, MAX_BATCH_SIZE);
+  if (codes.length === 0) return;
+
+  el("credit-warning").style.display = "none";
+
+  const btn = el("download-btn");
+  btn.disabled = true;
+  btn.querySelector(".btn-text").textContent = "Checking credits...";
+
+  const { licenseKey } = await chrome.storage.local.get(STORAGE.licenseKey);
+  if (licenseKey) {
+    try {
+      const credit = await apiCall("checkCredit", { key: licenseKey });
+      if (credit.remaining < codes.length) {
+        showCreditWarning(credit.remaining, codes.length);
+        return;
+      }
+    } catch (_) {
+      // Credit check failed — proceed; the backend checks again per download.
+    }
+  }
+
+  updateDownloadButton();
+  showBatchRunning({ current: 0, total: codes.length, code: null });
+
+  const domain = new URL((await activeTab()).url).hostname;
+  const result = await chrome.runtime.sendMessage({
+    action: "batchDownload",
+    codes,
+    domain,
+  });
+
+  // The popup may have been reopened mid-batch, in which case the message above
+  // resolves for whoever is listening; guard against a missing result.
+  if (result && !result.success) {
+    el("progress").textContent = `Error: ${result.error}`;
+    resetButtons();
+  }
+}
+
+// --- Message handling ---
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (message.action === "collectProgress") {
+    el("collect-progress-text").textContent =
+      `Reading page ${message.pagesRead} of ${message.lastPage} · ${message.found} found`;
+  }
+  if (message.action === "progress") {
+    if (message.status === "cancelled") {
+      el("progress").textContent =
+        `Cancelled after ${message.current} of ${message.total}`;
+    } else {
+      applyProgress(message.current, message.total, message.code);
+    }
+  }
+  if (message.action === "creditUpdate") {
+    updateCreditBadge(message.remaining);
+  }
+  if (message.action === "batchComplete") {
+    showBatchComplete(message);
+  }
+});
+
+// --- Page bootstrap ---
+
+async function renderReservationsScreen() {
+  const tab = await activeTab();
+
+  if (!tab.url || !RESERVATIONS_URL.test(tab.url)) {
+    showScreen("not-on-airbnb");
+    return;
+  }
+
+  let response;
+  try {
+    response = await askPage({ action: "getReservations" });
+  } catch (err) {
+    showScreen("not-on-airbnb");
+    el("not-on-airbnb").querySelector(".hint").textContent =
       "Couldn't read this page. Try reloading it, then reopen the extension.";
     console.error("[GetBnBInvoice]", err);
+    return;
+  }
+
+  reservations = response?.reservations || [];
+
+  if (reservations.length === 0) {
+    showScreen("not-on-airbnb");
+    el("not-on-airbnb").querySelector(".hint").textContent =
+      "No reservations found on this page.";
+    return;
+  }
+
+  showScreen("reservations-area");
+  renderReservations(reservations);
+  // Sets the status line too: what "40" means depends on the pagination state.
+  renderPaginationBar(response?.pagination);
+}
+
+function wireControls() {
+  el("select-all-btn").addEventListener("click", () => {
+    el("reservation-list")
+      .querySelectorAll('input[type="checkbox"]')
+      .forEach((cb) => (cb.checked = true));
+    updateDownloadButton();
+  });
+
+  el("deselect-all-btn").addEventListener("click", () => {
+    el("reservation-list")
+      .querySelectorAll('input[type="checkbox"]')
+      .forEach((cb) => (cb.checked = false));
+    updateDownloadButton();
+  });
+
+  el("reservation-list").addEventListener("change", () => {
+    el("credit-warning").style.display = "none";
+    updateDownloadButton();
+  });
+
+  el("collect-all-btn").addEventListener("click", collectAllPages);
+
+  el("collect-cancel-btn").addEventListener("click", async () => {
+    el("collect-progress-text").textContent = "Stopping...";
+    await askPage({ action: "abortCollect" });
+  });
+
+  el("details-toggle").addEventListener("change", async (e) => {
+    settings.downloadReservationDetails = e.target.checked;
+    await saveSettings();
+    updateDownloadButton();
+  });
+
+  el("download-btn").addEventListener("click", startDownload);
+
+  el("cancel-btn").addEventListener("click", async () => {
+    const btn = el("cancel-btn");
+    btn.disabled = true;
+    btn.querySelector(".btn-text").textContent = "Cancelling...";
+    await chrome.runtime.sendMessage({ action: "abortBatch" });
+  });
+}
+
+async function init() {
+  await loadSettings();
+  el("details-toggle").checked = settings.downloadReservationDetails;
+  wireControls();
+
+  const { licenseKey } = await chrome.storage.local.get(STORAGE.licenseKey);
+  if (!licenseKey) {
+    showScreen("intro");
+    setupIntro();
+    return;
+  }
+
+  try {
+    const result = await apiCall("checkCredit", { key: licenseKey });
+    if (result.error === "invalid_key") {
+      await chrome.storage.local.remove(STORAGE.licenseKey);
+      showScreen("intro");
+      setupIntro();
+      return;
+    }
+    updateCreditBadge(result.remaining);
+    if (result.remaining <= 0) {
+      showScreen("no-credits");
+      return;
+    }
+  } catch (e) {
+    // API error — continue; credits are checked again at download time.
+    console.error("[GetBnBInvoice] Credit check failed:", e);
+  }
+
+  await renderReservationsScreen();
+
+  await rejoinBatch();
+}
+
+// The popup is disposable, the download is not: a batch started earlier may
+// still be running, or may have finished while the popup was closed.
+async function rejoinBatch() {
+  const stored = await chrome.storage.local.get(BATCH_STATE_KEY);
+  const batch = stored[BATCH_STATE_KEY];
+  if (!batch) return;
+
+  if (batch.running) {
+    // Ask the worker rather than trusting the flag. If it was restarted
+    // mid-batch — reloading the extension does exactly that — the stored flag
+    // is stale and would otherwise leave the popup stuck on a frozen progress
+    // bar with no way back.
+    let stillRunning = false;
+    try {
+      const status = await chrome.runtime.sendMessage({ action: "batchStatus" });
+      stillRunning = Boolean(status?.running);
+    } catch (_) {
+      stillRunning = false;
+    }
+
+    if (stillRunning) {
+      showScreen("reservations-area");
+      showBatchRunning(batch);
+      return;
+    }
+
+    await chrome.storage.local.set({
+      [BATCH_STATE_KEY]: { ...batch, running: false, interrupted: true },
+    });
+    setStatus(
+      `Last download was interrupted after ${batch.current || 0} of ${batch.total || 0}.`
+    );
+    return;
+  }
+
+  // Report a batch that finished while the popup was closed, but only while the
+  // result is still relevant.
+  const age = Date.now() - (batch.finishedAt || 0);
+  if (batch.finishedAt && age < RECENT_BATCH_MS) {
+    showScreen("reservations-area");
+    showBatchComplete(batch);
   }
 }
 

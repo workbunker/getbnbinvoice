@@ -1,0 +1,11 @@
+{
+  "name": "getbnbinvoice",
+  "private": true,
+  "description": "Chrome extension, landing page and backend for GetBnBInvoice",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "jsdom": "^25.0.1"
+  }
+}

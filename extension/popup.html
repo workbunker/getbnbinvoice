@@ -131,7 +131,20 @@
           <button id="deselect-all-btn" class="text-btn">Deselect all</button>
         </div>
       </div>
+      <div id="pagination-bar" class="pagination-bar" style="display:none;">
+        <p id="pagination-text"></p>
+        <button id="collect-all-btn" class="text-btn text-btn-strong">Collect all pages</button>
+      </div>
+      <div id="collect-progress" class="collect-progress" style="display:none;">
+        <div class="spinner spinner-sm"></div>
+        <p id="collect-progress-text"></p>
+        <button id="collect-cancel-btn" class="text-btn">Stop</button>
+      </div>
       <div id="reservation-list"></div>
+      <label class="setting">
+        <input type="checkbox" id="details-toggle" />
+        <span>Also download the reservation detail page</span>
+      </label>
       <div id="credit-warning" class="credit-warning" style="display:none;">
         <svg class="icon-warning" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/>
@@ -160,11 +173,11 @@
           <div class="progress-bar" id="progress-bar"></div>
         </div>
         <p id="progress" class="progress"></p>
-        <p id="dont-close-warning" class="dont-close-warning">
+        <p id="keep-going-note" class="keep-going-note">
           <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
           </svg>
-          Don't close this popup while downloading.
+          You can close this popup — the download keeps going.
         </p>
       </div>
     </div>
@@ -180,6 +193,7 @@
       This extension is not affiliated with Airbnb. Airbnb is a trademark of Airbnb, Inc.
     </footer>
   </div>
+  <script src="config.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

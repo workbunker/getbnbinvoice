@@ -18,7 +18,9 @@ function scrapeReservations() {
       const text = cell.textContent.trim();
       if (/^HM[A-Z0-9]{6,}$/.test(text)) {
         code = text;
-      } else if (text.startsWith("€")) {
+      } else if (text.includes("€") && /\d/.test(text)) {
+        // Amount column — the symbol trails the number in most EU locales
+        // ("1 234,56 €") and leads it in a few ("€1,234.56").
         amount = text;
       } else if (cell.querySelector("a") && !guest) {
         // Guest name is typically a link

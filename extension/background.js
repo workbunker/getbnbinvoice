@@ -141,7 +141,13 @@ async function handleBatchDownload(codes, domain) {
 // --- Single reservation download ---
 
 async function handlePrintToPDF(code, domain) {
-  const url = `https://${domain}/hosting/reservations/details/${code}`;
+  // Plain /hosting/reservations/details/<code> now redirects to the new
+  // /hosting/stay/<code> panel, which prints the guest profile rather than the
+  // booking. legacy_hrd=true keeps the old printable detail page, which carries
+  // both the payment breakdown and the VAT invoice link. Airbnb's own "Print"
+  // action adds print=true as well, but that fires window.print() and blocks
+  // the renderer on the dialog — printToPDF already renders with print media.
+  const url = `https://${domain}/hosting/reservations/details/${code}?legacy_hrd=true`;
   console.log(`[GetBnBInvoice] Opening reservation: ${url}`);
 
   const tab = await chrome.tabs.create({ url, active: false });
@@ -221,9 +227,31 @@ async function downloadPDF(base64Data, filename) {
 async function findInvoiceLinks(tabId) {
   const results = await chrome.scripting.executeScript({
     target: { tabId },
-    func: () => {
-      const links = document.querySelectorAll('a[href*="/invoice/"]');
-      return Array.from(links).map(a => a.href);
+    func: async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const collect = () =>
+        Array.from(document.querySelectorAll('a[href*="/invoice/"]')).map(a => a.href);
+
+      const upfront = collect();
+      if (upfront.length) return upfront;
+
+      // Fallback for the new /hosting/stay/<code> panel, which we land on if
+      // legacy_hrd ever stops working: there the invoice link only renders once
+      // the earnings panel is opened. That trigger has no stable testid and its
+      // aria-label is localised, so match it by the currency amount instead.
+      const candidates = Array.from(
+        document.querySelectorAll('button, [role="button"]')
+      ).filter(b => /\d/.test(b.textContent) && /[€$£]/.test(b.textContent));
+
+      for (const btn of candidates) {
+        btn.click();
+        for (let i = 0; i < 10; i++) {
+          await wait(500);
+          const links = collect();
+          if (links.length) return links;
+        }
+      }
+      return collect();
     },
   });
   return results[0]?.result || [];

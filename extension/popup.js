@@ -108,6 +108,20 @@ async function handleActivateKey() {
 
 // --- Reservations ---
 
+// The content script is only injected on page load. If the Airbnb tab was
+// already open when the extension was installed or reloaded, sendMessage
+// fails — inject it on demand and retry before giving up.
+async function getReservations(tabId) {
+  try {
+    const response = await chrome.tabs.sendMessage(tabId, { action: "getReservations" });
+    return response.reservations || [];
+  } catch (_) {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+    const response = await chrome.tabs.sendMessage(tabId, { action: "getReservations" });
+    return response.reservations || [];
+  }
+}
+
 async function checkPageAndRender() {
   const loading = document.getElementById("loading");
   const notOnAirbnb = document.getElementById("not-on-airbnb");
@@ -124,8 +138,7 @@ async function checkPageAndRender() {
       return;
     }
 
-    const response = await chrome.tabs.sendMessage(tab.id, { action: "getReservations" });
-    const reservations = response.reservations || [];
+    const reservations = await getReservations(tab.id);
 
     loading.style.display = "none";
 
@@ -311,6 +324,8 @@ async function checkPageAndRender() {
   } catch (err) {
     loading.style.display = "none";
     notOnAirbnb.style.display = "block";
+    notOnAirbnb.querySelector(".hint").textContent =
+      "Couldn't read this page. Try reloading it, then reopen the extension.";
     console.error("[GetBnBInvoice]", err);
   }
 }

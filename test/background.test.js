@@ -248,6 +248,28 @@ test("the detail page is fetched with legacy_hrd, never with print", async () =>
   assert.doesNotMatch(createdTabs[0].url, /print=true/);
 });
 
+test("cancelling mid-reservation stops without burning the retry", async () => {
+  // A reservation with two invoices, aborted after the first: the second must
+  // not download, and the batch must not retry the cancelled reservation.
+  const { worker, downloads } = loadWorker({
+    invoiceLinks: ["https://www.airbnb.pt/invoice/a", "https://www.airbnb.pt/invoice/b"],
+  });
+
+  // Abort as soon as the batch reports it is downloading the first reservation.
+  global.chrome.runtime.sendMessage = (msg) => {
+    if (msg.action === "progress" && msg.status === "downloading") {
+      worker.__abort();
+    }
+    return Promise.resolve();
+  };
+
+  const result = await worker.handleBatchDownload(["HMAAAAAAAA", "HMBBBBBBBB"], "www.airbnb.pt");
+
+  // The first reservation was cancelled part-way, the second never started.
+  assert.ok(result.succeeded <= 1);
+  assert.ok(!downloads.includes("GetBnBInvoice/VAT_Invoice_HMBBBBBBBB.pdf"));
+});
+
 test("the domain from the active tab is used, not a hardcoded one", async () => {
   const { worker, createdTabs } = loadWorker();
   await worker.handleBatchDownload(["HMAAAAAAAA"], "www.airbnb.fr");

@@ -55,12 +55,6 @@ async function useCredit(reservationCode) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.action === "printToPDF") {
-    handlePrintToPDF(message.code, message.domain)
-      .then(result => sendResponse(result))
-      .catch(err => sendResponse({ success: false, error: err.message }));
-    return true;
-  }
   if (message.action === "batchDownload") {
     if (batchRunning) {
       sendResponse({ success: false, error: "A download is already running" });
@@ -137,6 +131,12 @@ async function handleBatchDownload(codes, domain) {
         result = await handlePrintToPDF(code, domain, settings);
         break;
       } catch (err) {
+        // A cancel mid-reservation should stop now, not burn the retry redoing
+        // work the user asked to abandon.
+        if (err.message === "aborted") {
+          result = { success: false, error: "cancelled" };
+          break;
+        }
         if (attempt < MAX_RETRIES) {
           console.log(`[GetBnBInvoice] Retry ${attempt + 1} for ${code}: ${err.message}`);
           await sleep(TIMING.beforeRetry);
@@ -252,6 +252,11 @@ async function handlePrintToPDF(code, domain, settings) {
     }
 
     for (let i = 0; i < invoiceLinks.length; i++) {
+      // Check between invoices: a reservation with an invoice plus a credit
+      // note takes several page loads, and Cancel should not have to wait for
+      // all of them.
+      if (abortRequested) throw new Error("aborted");
+
       const invoiceUrl = invoiceLinks[i];
       console.log(`[GetBnBInvoice] Opening invoice: ${invoiceUrl}`);
 
@@ -373,5 +378,8 @@ function sleep(ms) {
 
 // Exposed for the test suite; `module` does not exist in a service worker.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { handleBatchDownload, handlePrintToPDF, getSettings, TIMING };
+  module.exports = {
+    handleBatchDownload, handlePrintToPDF, getSettings, TIMING,
+    __abort: () => { abortRequested = true; },
+  };
 }

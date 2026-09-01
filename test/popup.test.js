@@ -149,6 +149,13 @@ test("a lookalike domain cannot pass for Airbnb", () => {
   assert.equal(api.isReservationsPage("https://notairbnb.com/hosting/reservations"), false);
 });
 
+test("an explicit port does not defeat the match", () => {
+  const { api } = loadPopup();
+  // Chrome injects regardless of port; the popup must agree, or it would hide
+  // its UI on a page the content script is actually running on.
+  assert.equal(api.isReservationsPage("https://www.airbnb.pt:8443/hosting/reservations"), true);
+});
+
 // --- Duration estimates ---
 
 test("durations are phrased in units people read at a glance", () => {

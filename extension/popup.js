@@ -35,7 +35,9 @@ function matchPatternToRegExp(pattern) {
   // Only in the path does "*" mean "anything at all".
   const pathRe = escape(path).replace(/\*/g, ".*");
 
-  return new RegExp(`^${schemeRe}://${hostRe}${pathRe}$`);
+  // Chrome matches host patterns regardless of port, so an explicit port in the
+  // URL (a TLS-inspecting proxy, a local harness) must not defeat the match.
+  return new RegExp(`^${schemeRe}://${hostRe}(?::\\d+)?${pathRe}$`);
 }
 
 function isReservationsPage(url) {
@@ -480,12 +482,14 @@ chrome.runtime.onMessage.addListener((message) => {
 
 // --- Page bootstrap ---
 
+// Returns true when the reservations list is actually on screen, so the caller
+// (rejoinBatch) knows whether overlaying batch progress on it makes sense.
 async function renderReservationsScreen() {
   const tab = await activeTab();
 
   if (!isReservationsPage(tab.url)) {
     showScreen("not-on-airbnb");
-    return;
+    return false;
   }
 
   let response;
@@ -496,7 +500,7 @@ async function renderReservationsScreen() {
     el("not-on-airbnb").querySelector(".hint").textContent =
       "Couldn't read this page. Try reloading it, then reopen the extension.";
     console.error("[GetBnBInvoice]", err);
-    return;
+    return false;
   }
 
   reservations = response?.reservations || [];
@@ -505,13 +509,14 @@ async function renderReservationsScreen() {
     showScreen("not-on-airbnb");
     el("not-on-airbnb").querySelector(".hint").textContent =
       "No reservations found on this page.";
-    return;
+    return false;
   }
 
   showScreen("reservations-area");
   renderReservations(reservations);
   // Sets the status line too: what "40" means depends on the pagination state.
   renderPaginationBar(response?.pagination);
+  return true;
 }
 
 function wireControls() {
@@ -593,14 +598,25 @@ async function init() {
     console.error("[GetBnBInvoice] Credit check failed:", e);
   }
 
-  await renderReservationsScreen();
+  const onList = await renderReservationsScreen();
 
-  await rejoinBatch();
+  await rejoinBatch(onList);
+}
+
+// Surface a one-line batch note wherever the user actually is. On the
+// reservations screen the status line is visible; otherwise the not-on-airbnb
+// hint is, and writing to a hidden #status would tell them nothing.
+function noteBatch(onList, text) {
+  if (onList) {
+    setStatus(text);
+  } else {
+    el("not-on-airbnb").querySelector(".hint").textContent = text;
+  }
 }
 
 // The popup is disposable, the download is not: a batch started earlier may
 // still be running, or may have finished while the popup was closed.
-async function rejoinBatch() {
+async function rejoinBatch(onList) {
   const stored = await chrome.storage.local.get(BATCH_STATE_KEY);
   const batch = stored[BATCH_STATE_KEY];
   if (!batch) return;
@@ -619,26 +635,37 @@ async function rejoinBatch() {
     }
 
     if (stillRunning) {
-      showScreen("reservations-area");
-      showBatchRunning(batch);
+      // Only overlay the live progress bar when the reservations list is on
+      // screen; flipping to an empty reservations-area from another page would
+      // hide the accurate "not on Airbnb" message behind a bar with no list.
+      if (onList) {
+        showScreen("reservations-area");
+        showBatchRunning(batch);
+      } else {
+        noteBatch(false, `A download is running (${batch.current || 0} of ${batch.total || 0}). Open your reservations page to watch it.`);
+      }
       return;
     }
 
     await chrome.storage.local.set({
       [BATCH_STATE_KEY]: { ...batch, running: false, interrupted: true },
     });
-    setStatus(
-      `Last download was interrupted after ${batch.current || 0} of ${batch.total || 0}.`
-    );
+    noteBatch(onList, `Last download was interrupted after ${batch.current || 0} of ${batch.total || 0}.`);
     return;
   }
 
-  // Report a batch that finished while the popup was closed, but only while the
-  // result is still relevant.
+  // Report a batch that finished while the popup was closed — once, and only
+  // while the result is still fresh. Marking it seen stops the summary
+  // reappearing over the list every time the popup is reopened.
   const age = Date.now() - (batch.finishedAt || 0);
-  if (batch.finishedAt && age < RECENT_BATCH_MS) {
-    showScreen("reservations-area");
-    showBatchComplete(batch);
+  if (batch.finishedAt && !batch.seen && age < RECENT_BATCH_MS) {
+    await chrome.storage.local.set({ [BATCH_STATE_KEY]: { ...batch, seen: true } });
+    if (onList) {
+      showScreen("reservations-area");
+      showBatchComplete(batch);
+    } else {
+      noteBatch(false, `Last download finished: ${batch.succeeded || 0} downloaded.`);
+    }
   }
 }
 

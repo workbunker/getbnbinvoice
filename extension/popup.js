@@ -8,7 +8,22 @@ const BATCH_STATE_KEY = STORAGE.batchState;
 const SECONDS_PER_RESERVATION = 6;
 const SECONDS_PER_RESERVATION_WITH_DETAILS = 10;
 
-const RESERVATIONS_URL = /airbnb\.[a-z.]+\/hosting\/reservations/;
+// Which pages count as "the reservations list" is decided by the manifest, not
+// by a second pattern kept in sync by hand: the popup must never claim to
+// support a domain the extension has no permission to inject into.
+function matchPatternToRegExp(pattern) {
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`);
+}
+
+function isReservationsPage(url) {
+  if (!url) return false;
+  const patterns =
+    chrome.runtime.getManifest().content_scripts?.[0]?.matches || [];
+  return patterns.some((pattern) => matchPatternToRegExp(pattern).test(url));
+}
 
 // How long after a batch ends we still surface its result when the popup is
 // reopened. Long enough to catch someone coming back to check, short enough not
@@ -419,7 +434,7 @@ chrome.runtime.onMessage.addListener((message) => {
 async function renderReservationsScreen() {
   const tab = await activeTab();
 
-  if (!tab.url || !RESERVATIONS_URL.test(tab.url)) {
+  if (!isReservationsPage(tab.url)) {
     showScreen("not-on-airbnb");
     return;
   }
@@ -573,3 +588,8 @@ async function rejoinBatch() {
 }
 
 init();
+
+// Exposed for the test suite; `module` does not exist in an extension page.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { matchPatternToRegExp, isReservationsPage, formatDuration };
+}

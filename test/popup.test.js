@@ -159,3 +159,62 @@ test("durations are phrased in units people read at a glance", () => {
   assert.equal(api.formatDuration(3600), "1h00");
   assert.equal(api.formatDuration(5400), "1h30");
 });
+
+// --- Selection is preserved across "Load all pages" (I6) ---
+
+test("collecting more pages keeps the user's deselections", async () => {
+  const { api } = loadPopup();
+  const t = api._test;
+
+  // Page 1 shown; user unchecks the middle one.
+  t.reservations = [
+    { code: "HMPAGE1AAA", guest: "A", checkin: "", amount: "" },
+    { code: "HMPAGE1BBB", guest: "B", checkin: "", amount: "" },
+    { code: "HMPAGE1CCC", guest: "C", checkin: "", amount: "" },
+  ];
+  t.renderReservations(t.reservations);
+  document.querySelector('input[value="HMPAGE1BBB"]').checked = false;
+
+  // Simulate what collectAllPages does after the collect returns: capture the
+  // deselection, re-render the full (larger) list, reapply.
+  const before = t.reservations.map((r) => r.code);
+  const deselected = new Set(before.filter((c) => !t.checkedCodes().includes(c)));
+
+  t.reservations = [
+    ...t.reservations,
+    { code: "HMPAGE2XXX", guest: "X", checkin: "", amount: "" },
+    { code: "HMPAGE2YYY", guest: "Y", checkin: "", amount: "" },
+  ];
+  t.renderReservations(t.reservations);
+  t.applyDeselection(deselected);
+
+  const checked = t.checkedCodes();
+  assert.ok(!checked.includes("HMPAGE1BBB"), "the deselected row stays unchecked");
+  assert.ok(checked.includes("HMPAGE1AAA"), "other page-1 rows stay checked");
+  assert.ok(checked.includes("HMPAGE2XXX"), "newly loaded rows default to checked");
+  assert.equal(checked.length, 4);
+});
+
+// --- Credit badge never shows "undefined" (I5) ---
+
+test("a non-invalid-key API error does not paint the badge with undefined", async () => {
+  // apiCall only throws on 5xx; a { error: "rate_limited" } body resolves
+  // normally and used to fall through to updateCreditBadge(undefined).
+  const { api } = loadPopup({ storage: { licenseKey: "GBNB-XXXX-XXXX-XXXX" } });
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ error: "rate_limited" }),
+  });
+
+  await api._test.init();
+
+  // The old code called updateCreditBadge(undefined), which both printed
+  // "undefined" and revealed the badge. The guard now skips it entirely.
+  assert.notEqual(document.getElementById("credit-count").textContent, "undefined");
+  assert.notEqual(
+    document.getElementById("credit-badge").style.display,
+    "flex",
+    "badge stays hidden when the credit count is unknown"
+  );
+});

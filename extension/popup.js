@@ -281,11 +281,19 @@ async function collectAllPages() {
   el("collect-progress-text").textContent = "Reading page 1...";
   updateDownloadButton();
 
+  // Carry the user's deselections across the re-render. renderReservations
+  // checks every box, so without this a run started after unchecking some rows
+  // would silently re-select them all.
+  const shownBefore = reservations.map((r) => r.code);
+  const checkedBefore = new Set(checkedCodes());
+  const deselected = new Set(shownBefore.filter((code) => !checkedBefore.has(code)));
+
   try {
     const result = await askPage({ action: "collectAllPages" });
     if (result?.reservations?.length) {
       reservations = result.reservations;
       renderReservations(reservations);
+      applyDeselection(deselected);
     }
     if (result?.error) {
       setStatus(`Stopped after ${result.pagesRead} pages — ${result.error}`);
@@ -302,6 +310,16 @@ async function collectAllPages() {
     el("collect-progress").style.display = "none";
     updateDownloadButton();
   }
+}
+
+function applyDeselection(deselectedCodes) {
+  if (!deselectedCodes.size) return;
+  el("reservation-list")
+    .querySelectorAll('input[type="checkbox"]')
+    .forEach((cb) => {
+      if (deselectedCodes.has(cb.value)) cb.checked = false;
+    });
+  updateDownloadButton();
 }
 
 // --- Batch download ---
@@ -411,12 +429,23 @@ async function startDownload() {
   updateDownloadButton();
   showBatchRunning({ current: 0, total: codes.length, code: null });
 
-  const domain = new URL((await activeTab()).url).hostname;
-  const result = await chrome.runtime.sendMessage({
-    action: "batchDownload",
-    codes,
-    domain,
-  });
+  let result;
+  try {
+    const domain = new URL((await activeTab()).url).hostname;
+    result = await chrome.runtime.sendMessage({
+      action: "batchDownload",
+      codes,
+      domain,
+    });
+  } catch (err) {
+    // The service worker may have been asleep and failed to wake for this
+    // message. Without this the promise rejects unhandled, resetButtons never
+    // runs, and the popup is stuck on a 0% bar for a batch that never started.
+    el("progress").textContent = "Couldn't start the download. Please try again.";
+    console.error("[GetBnBInvoice] batchDownload failed to start:", err);
+    resetButtons();
+    return;
+  }
 
   // The popup may have been reopened mid-batch, in which case the message above
   // resolves for whoever is listening; guard against a missing result.
@@ -548,6 +577,12 @@ async function init() {
       setupIntro();
       return;
     }
+    // Any other error shape (rate limited, maintenance) has no numeric
+    // remaining. Treat it like a network failure — skip the badge and let the
+    // per-download check catch it — rather than showing "undefined credits".
+    if (typeof result.remaining !== "number") {
+      throw new Error(result.error || "unexpected_credit_response");
+    }
     updateCreditBadge(result.remaining);
     if (result.remaining <= 0) {
       showScreen("no-credits");
@@ -611,5 +646,20 @@ init();
 
 // Exposed for the test suite; `module` does not exist in an extension page.
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { matchPatternToRegExp, isReservationsPage, formatDuration };
+  module.exports = {
+    matchPatternToRegExp,
+    isReservationsPage,
+    formatDuration,
+    // For the test suite to drive flows without a real browser.
+    _test: {
+      init,
+      collectAllPages,
+      applyDeselection,
+      checkedCodes,
+      renderReservations,
+      updateCreditBadge,
+      get reservations() { return reservations; },
+      set reservations(v) { reservations = v; },
+    },
+  };
 }

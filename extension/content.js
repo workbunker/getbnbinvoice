@@ -5,9 +5,9 @@ const CODE_PATTERN = /^HM[A-Z0-9]{6,}$/;
 
 // How long to wait for a page of results to swap in after clicking through the
 // pager, and how often to check. Airbnb usually takes well under a second, but
-// a slow connection on a large account can take several.
-const PAGE_SWAP_TIMEOUT = 20000;
-const PAGE_SWAP_POLL = 250;
+// a slow connection on a large account can take several. Grouped so the test
+// suite can collapse the waits.
+const PAGING = { swapTimeout: 20000, swapPoll: 250 };
 
 let collectAborted = false;
 
@@ -146,79 +146,102 @@ function firstCodeOnPage() {
 // rows twice or read a half-swapped table.
 async function waitForPageSwap(previousFirstCode) {
   let waited = 0;
-  while (waited < PAGE_SWAP_TIMEOUT) {
-    await sleep(PAGE_SWAP_POLL);
-    waited += PAGE_SWAP_POLL;
+  while (waited < PAGING.swapTimeout) {
+    await sleep(PAGING.swapPoll);
+    waited += PAGING.swapPoll;
     const now = firstCodeOnPage();
     if (now && now !== previousFirstCode) return true;
   }
   return false;
 }
 
+// One collection at a time. A reopened popup can offer "Load all pages" again
+// while a previous run is still walking the table; two loops sharing the same
+// pager would consume each other's page-swap signals.
+let collecting = false;
+
 async function collectAllPages() {
+  if (collecting) {
+    return { reservations: [], pagesRead: 0, error: "Já está a recolher páginas." };
+  }
+  collecting = true;
   collectAborted = false;
 
-  const collected = [];
-  const seen = new Set();
-  const startPage = currentPage(paginationNav());
-  let pagesRead = 0;
-
-  while (true) {
-    if (collectAborted) {
-      return { reservations: collected, pagesRead, aborted: true };
+  try {
+    // Always begin at page 1, whatever page the user left the table on.
+    // Otherwise the earlier pages are never read, yet the popup would report
+    // the total as complete — silently dropping reservations from the front.
+    if (!(await goToFirstPage())) {
+      return { reservations: [], pagesRead: 0, error: "Não consegui voltar à primeira página." };
     }
 
-    // Skip rows already gathered — defensive, in case Airbnb repeats one across
-    // a page boundary while the underlying list shifts.
-    for (const reservation of scrapeReservations()) {
-      if (!seen.has(reservation.code)) {
-        seen.add(reservation.code);
-        collected.push(reservation);
+    const collected = [];
+    const seen = new Set();
+    let pagesRead = 0;
+
+    while (true) {
+      if (collectAborted) {
+        await goToFirstPage();
+        return { reservations: collected, pagesRead, aborted: true };
+      }
+
+      // Skip rows already gathered — defensive, in case Airbnb repeats one
+      // across a page boundary while the underlying list shifts.
+      for (const reservation of scrapeReservations()) {
+        if (!seen.has(reservation.code)) {
+          seen.add(reservation.code);
+          collected.push(reservation);
+        }
+      }
+      pagesRead++;
+
+      const nav = paginationNav();
+      const info = paginationInfo();
+      notifyPopup({
+        action: "collectProgress",
+        pagesRead,
+        lastPage: info.lastPage,
+        found: collected.length,
+      });
+
+      const next = nextButton(nav);
+      if (!next || next.disabled || info.currentPage >= info.lastPage) break;
+
+      const before = firstCodeOnPage();
+      next.click();
+      if (!(await waitForPageSwap(before))) {
+        await goToFirstPage();
+        return {
+          reservations: collected,
+          pagesRead,
+          error: `A página ${pagesRead + 1} demorou demasiado a carregar.`,
+        };
       }
     }
-    pagesRead++;
 
-    const nav = paginationNav();
-    const info = paginationInfo();
-    notifyPopup({
-      action: "collectProgress",
-      pagesRead,
-      lastPage: info.lastPage,
-      found: collected.length,
-    });
-
-    const next = nextButton(nav);
-    if (!next || next.disabled || info.currentPage >= info.lastPage) break;
-
-    const before = firstCodeOnPage();
-    next.click();
-    if (!(await waitForPageSwap(before))) {
-      return {
-        reservations: collected,
-        pagesRead,
-        error: `A página ${pagesRead + 1} demorou demasiado a carregar.`,
-      };
-    }
+    await goToFirstPage();
+    return { reservations: collected, pagesRead, aborted: false };
+  } finally {
+    collecting = false;
   }
-
-  await returnToPage(startPage);
-  return { reservations: collected, pagesRead, aborted: false };
 }
 
-// Put the table back where the user left it, so collecting doesn't silently
-// move them to the last page of their results.
-async function returnToPage(target) {
+// Jump the table to page 1. Airbnb always renders the "1" button, even when the
+// pager is truncated to "1 … 248 249 250", so this works from any page — unlike
+// looking for a mid-range page number that truncation may have hidden.
+async function goToFirstPage() {
   const nav = paginationNav();
-  if (!nav || currentPage(nav) === target) return;
+  if (!nav) return true; // single page: already there
+  if (currentPage(nav) === 1) return true;
 
-  const button = [...nav.querySelectorAll("button")].find(
-    b => parseInt(b.textContent.trim(), 10) === target
+  const one = [...nav.querySelectorAll("button")].find(
+    b => b.textContent.trim() === "1"
   );
-  if (!button) return;
+  if (!one) return false;
 
   const before = firstCodeOnPage();
-  button.click();
-  await waitForPageSwap(before);
+  one.click();
+  return waitForPageSwap(before);
 }
 
 function notifyPopup(message) {
@@ -263,5 +286,10 @@ if (typeof module !== "undefined" && module.exports) {
     nextButton,
     currentPage,
     pageNumbers,
+    collectAllPages,
+    goToFirstPage,
+    // Lets a test drive the abort path without a popup message.
+    abortCollect: () => { collectAborted = true; },
+    PAGING,
   };
 }

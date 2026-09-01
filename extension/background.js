@@ -6,9 +6,17 @@ const { MAX_BATCH_SIZE, STORAGE, DEFAULT_SETTINGS, DOWNLOAD_FOLDER, API } = self
 const BATCH_STATE_KEY = STORAGE.batchState;
 const SETTINGS_KEY = STORAGE.settings;
 
-const DELAY_BETWEEN_RESERVATIONS = 2000;
-const PAGE_LOAD_TIMEOUT = 15000;
 const MAX_RETRIES = 1;
+
+// Grouped so the test suite can collapse them. Airbnb renders the detail page
+// well after the load event, hence the waits either side of the capture.
+const TIMING = {
+  betweenReservations: 2000,
+  afterDetailLoad: 3000,
+  afterInvoiceLoad: 2000,
+  beforeRetry: 1000,
+  pageLoadTimeout: 15000,
+};
 
 let abortRequested = false;
 // Guards against a second batch being started from a reopened popup while one
@@ -131,7 +139,7 @@ async function handleBatchDownload(codes, domain) {
       } catch (err) {
         if (attempt < MAX_RETRIES) {
           console.log(`[GetBnBInvoice] Retry ${attempt + 1} for ${code}: ${err.message}`);
-          await sleep(1000);
+          await sleep(TIMING.beforeRetry);
         } else {
           result = { success: false, error: err.message };
         }
@@ -145,19 +153,22 @@ async function handleBatchDownload(codes, domain) {
         notifyPopup({ action: "creditUpdate", remaining });
       } catch (creditErr) {
         if (creditErr.message === "no_credits") {
-          // Download succeeded but can't deduct — still count it (user got a freebie)
+          // The file was already downloaded, so let the user keep it, but stop
+          // here rather than handing out the rest for free.
           results.push({ code, ...result });
-          const succeeded = results.filter((r) => r.success).length;
           const summary = {
-            total,
-            succeeded,
-            failed: 0,
-            errors: [],
+            total: results.length,
+            succeeded: results.filter((r) => r.success).length,
+            failed: results.filter((r) => !r.success).length,
+            errors: results.filter((r) => !r.success).map((r) => `${r.code}: ${r.error}`),
+            creditFailures,
             error: `Out of credits after ${i + 1} of ${total} reservations`,
           };
           notifyPopup({ action: "batchComplete", ...summary });
           await setBatchState({ running: false, finishedAt: Date.now(), ...summary });
-          return { success: true, total: i + 1, succeeded, failed: 0, results };
+          // Return the same shape as the normal path: the caller should not have
+          // to guess why a batch stopped early.
+          return { success: true, ...summary, results };
         }
         // The download already happened, so the user keeps the file — but a
         // silent failure here means credits are consumed by nobody. Record it
@@ -176,7 +187,7 @@ async function handleBatchDownload(codes, domain) {
 
     // Delay between reservations (except after the last one)
     if (i < total - 1) {
-      await sleep(DELAY_BETWEEN_RESERVATIONS);
+      await sleep(TIMING.betweenReservations);
     }
   }
 
@@ -221,7 +232,7 @@ async function handlePrintToPDF(code, domain, settings) {
 
   try {
     await waitForTabLoad(tab.id);
-    await sleep(3000);
+    await sleep(TIMING.afterDetailLoad);
 
     const files = [];
 
@@ -246,7 +257,7 @@ async function handlePrintToPDF(code, domain, settings) {
 
       await chrome.tabs.update(tab.id, { url: invoiceUrl });
       await waitForTabLoad(tab.id);
-      await sleep(2000);
+      await sleep(TIMING.afterInvoiceLoad);
 
       const invoicePdf = await capturePageAsPDF(tab.id);
       const suffix = invoiceLinks.length > 1 ? `_${i + 1}` : "";
@@ -338,8 +349,8 @@ function waitForTabLoad(tabId) {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       chrome.tabs.onUpdated.removeListener(listener);
-      reject(new Error(`Page load timeout after ${PAGE_LOAD_TIMEOUT}ms`));
-    }, PAGE_LOAD_TIMEOUT);
+      reject(new Error(`Page load timeout after ${TIMING.pageLoadTimeout}ms`));
+    }, TIMING.pageLoadTimeout);
 
     function listener(id, changeInfo) {
       if (id === tabId && changeInfo.status === "complete") {
@@ -358,4 +369,9 @@ function notifyPopup(message) {
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Exposed for the test suite; `module` does not exist in a service worker.
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { handleBatchDownload, handlePrintToPDF, getSettings, TIMING };
 }

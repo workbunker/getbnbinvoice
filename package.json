@@ -3,7 +3,8 @@
   "private": true,
   "description": "Chrome extension, landing page and backend for GetBnBInvoice",
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "package": "node scripts/package.mjs"
   },
   "devDependencies": {
     "jsdom": "^25.0.1"

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GetBnBInvoice",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Bulk download VAT invoices and reservation receipts from your Airbnb hosting page",
   "permissions": [
     "activeTab",
@@ -12,8 +12,34 @@
     "storage"
   ],
   "host_permissions": [
-    "https://www.airbnb.pt/*",
-    "https://www.airbnb.com/*",
+    "https://*.airbnb.at/*",
+    "https://*.airbnb.be/*",
+    "https://*.airbnb.bg/*",
+    "https://*.airbnb.ch/*",
+    "https://*.airbnb.co.uk/*",
+    "https://*.airbnb.com/*",
+    "https://*.airbnb.com.mt/*",
+    "https://*.airbnb.cz/*",
+    "https://*.airbnb.de/*",
+    "https://*.airbnb.dk/*",
+    "https://*.airbnb.es/*",
+    "https://*.airbnb.fi/*",
+    "https://*.airbnb.fr/*",
+    "https://*.airbnb.gr/*",
+    "https://*.airbnb.hu/*",
+    "https://*.airbnb.ie/*",
+    "https://*.airbnb.is/*",
+    "https://*.airbnb.it/*",
+    "https://*.airbnb.lt/*",
+    "https://*.airbnb.lu/*",
+    "https://*.airbnb.lv/*",
+    "https://*.airbnb.nl/*",
+    "https://*.airbnb.no/*",
+    "https://*.airbnb.pl/*",
+    "https://*.airbnb.pt/*",
+    "https://*.airbnb.se/*",
+    "https://*.airbnb.si/*",
+    "https://*.airbnb.sk/*",
     "https://*.cloudfunctions.net/*",
     "https://*.run.app/*"
   ],
@@ -36,10 +62,38 @@
   "content_scripts": [
     {
       "matches": [
-        "https://www.airbnb.pt/hosting/reservations*",
-        "https://www.airbnb.com/hosting/reservations*"
+        "https://*.airbnb.at/hosting/reservations*",
+        "https://*.airbnb.be/hosting/reservations*",
+        "https://*.airbnb.bg/hosting/reservations*",
+        "https://*.airbnb.ch/hosting/reservations*",
+        "https://*.airbnb.co.uk/hosting/reservations*",
+        "https://*.airbnb.com/hosting/reservations*",
+        "https://*.airbnb.com.mt/hosting/reservations*",
+        "https://*.airbnb.cz/hosting/reservations*",
+        "https://*.airbnb.de/hosting/reservations*",
+        "https://*.airbnb.dk/hosting/reservations*",
+        "https://*.airbnb.es/hosting/reservations*",
+        "https://*.airbnb.fi/hosting/reservations*",
+        "https://*.airbnb.fr/hosting/reservations*",
+        "https://*.airbnb.gr/hosting/reservations*",
+        "https://*.airbnb.hu/hosting/reservations*",
+        "https://*.airbnb.ie/hosting/reservations*",
+        "https://*.airbnb.is/hosting/reservations*",
+        "https://*.airbnb.it/hosting/reservations*",
+        "https://*.airbnb.lt/hosting/reservations*",
+        "https://*.airbnb.lu/hosting/reservations*",
+        "https://*.airbnb.lv/hosting/reservations*",
+        "https://*.airbnb.nl/hosting/reservations*",
+        "https://*.airbnb.no/hosting/reservations*",
+        "https://*.airbnb.pl/hosting/reservations*",
+        "https://*.airbnb.pt/hosting/reservations*",
+        "https://*.airbnb.se/hosting/reservations*",
+        "https://*.airbnb.si/hosting/reservations*",
+        "https://*.airbnb.sk/hosting/reservations*"
       ],
-      "js": ["content.js"]
+      "js": [
+        "content.js"
+      ]
     }
   ]
 }

@@ -12,10 +12,30 @@ const SECONDS_PER_RESERVATION_WITH_DETAILS = 10;
 // by a second pattern kept in sync by hand: the popup must never claim to
 // support a domain the extension has no permission to inject into.
 function matchPatternToRegExp(pattern) {
-  const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*");
-  return new RegExp(`^${escaped}$`);
+  // A match pattern is <scheme>://<host><path>, and the wildcards mean
+  // different things in each part. Escaping the whole string and turning every
+  // "*" into ".*" would let a host wildcard run past the "/" and match a
+  // completely different site that merely mentions ours in its query string —
+  // e.g. "https://*.airbnb.pt/*" would accept
+  // "https://evil.example/?next=https://www.airbnb.pt/hosting/reservations".
+  const parsed = /^(\*|https?):\/\/(\*|(?:\*\.)?[^/*]+)(\/.*)$/.exec(pattern);
+  if (!parsed) return /(?!)/; // unparseable pattern matches nothing
+  const [, scheme, host, path] = parsed;
+
+  const escape = (part) => part.replace(/[.+^${}()|[\]\\?]/g, "\\$&");
+
+  const schemeRe = scheme === "*" ? "https?" : scheme;
+  const hostRe =
+    host === "*"
+      ? "[^/]+"
+      : host.startsWith("*.")
+        // "*.airbnb.pt" covers airbnb.pt and its subdomains, and nothing else.
+        ? `(?:[^/]+\\.)?${escape(host.slice(2))}`
+        : escape(host);
+  // Only in the path does "*" mean "anything at all".
+  const pathRe = escape(path).replace(/\*/g, ".*");
+
+  return new RegExp(`^${schemeRe}://${hostRe}${pathRe}$`);
 }
 
 function isReservationsPage(url) {

@@ -85,23 +85,52 @@ test("every popup element the script reaches for exists in the HTML", () => {
 
 // --- Which pages the popup accepts ---
 
-test("the popup accepts exactly the pages the manifest grants", () => {
+test("the popup accepts the reservations page on every granted domain", () => {
   const { api } = loadPopup();
 
-  // Granted by the manifest today.
-  assert.equal(api.isReservationsPage("https://www.airbnb.pt/hosting/reservations"), true);
-  assert.equal(api.isReservationsPage("https://www.airbnb.pt/hosting/reservations/completed"), true);
-  assert.equal(api.isReservationsPage("https://www.airbnb.com/hosting/reservations/all"), true);
+  for (const url of [
+    "https://www.airbnb.pt/hosting/reservations",
+    "https://www.airbnb.pt/hosting/reservations/completed",
+    "https://www.airbnb.com/hosting/reservations/all",
+    "https://www.airbnb.es/hosting/reservations",
+    "https://www.airbnb.fr/hosting/reservations/completed",
+    "https://www.airbnb.de/hosting/reservations",
+    "https://www.airbnb.it/hosting/reservations",
+    "https://www.airbnb.co.uk/hosting/reservations",
+    "https://www.airbnb.com.mt/hosting/reservations",
+  ]) {
+    assert.equal(api.isReservationsPage(url), true, url);
+  }
 });
 
-test("domains the manifest does not grant are rejected", () => {
+test("the bare domain works, not just www", () => {
+  const { api } = loadPopup();
+  assert.equal(api.isReservationsPage("https://airbnb.pt/hosting/reservations"), true);
+});
+
+test("a domain the manifest does not grant is rejected", () => {
   const { api } = loadPopup();
 
-  // The regression this replaced: the popup claimed to support every Airbnb
-  // domain while the manifest only allowed two, so on airbnb.es it announced
-  // the page was fine and then failed to inject, blaming the page.
-  assert.equal(api.isReservationsPage("https://www.airbnb.es/hosting/reservations"), false);
-  assert.equal(api.isReservationsPage("https://www.airbnb.fr/hosting/reservations"), false);
+  // Airbnb domains outside the EU list: no permission, so the popup must say
+  // so plainly rather than failing to inject and blaming the page.
+  assert.equal(api.isReservationsPage("https://www.airbnb.com.br/hosting/reservations"), false);
+  assert.equal(api.isReservationsPage("https://www.airbnb.jp/hosting/reservations"), false);
+});
+
+test("a host wildcard does not run past the host", () => {
+  const { api } = loadPopup();
+
+  // Turning every "*" into ".*" made these match: the wildcard would cross the
+  // "/" and accept any site that merely mentioned airbnb.pt further along the
+  // URL. A page like this could then have the content script injected into it.
+  assert.equal(
+    api.isReservationsPage("https://evil.example/?next=https://www.airbnb.pt/hosting/reservations"),
+    false
+  );
+  assert.equal(
+    api.isReservationsPage("https://evil.example/a/.airbnb.pt/hosting/reservations"),
+    false
+  );
 });
 
 test("other Airbnb pages are rejected", () => {

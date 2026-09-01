@@ -1,6 +1,7 @@
 const { onRequest } = require("firebase-functions/v2/https");
 const { initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
+const { parseEmail, parseKey, parseReservationCode, clientIp } = require("./validate");
 
 initializeApp();
 const db = getFirestore();
@@ -28,53 +29,65 @@ exports.register = onRequest(
     if (req.method !== "POST")
       return json(res, 405, { error: "method_not_allowed" });
 
-    const email = (req.body.email || "").toString().toLowerCase().trim();
-    if (!email || !email.includes("@"))
-      return json(res, 400, { error: "invalid_email" });
+    const email = parseEmail(req.body.email);
+    if (email.error) return json(res, 400, { error: email.error });
 
-    const ip = req.ip || req.headers["x-forwarded-for"] || "unknown";
+    const ip = clientIp(req);
 
-    const existing = await db
-      .collection(COLLECTION)
-      .where("email", "==", email)
-      .limit(1)
-      .get();
-
-    if (!existing.empty) {
-      // Return key for MVP (no email sending yet).
-      // TODO: Remove key from response once email sending is added.
-      const data = existing.docs[0].data();
-      return json(res, 409, {
-        error: "already_registered",
-        message: "A key was already sent to this email",
-        key: data.key,
-      });
-    }
-
-    // Rate limit: max registrations per IP per day
+    // Best-effort per-IP throttle. Read outside the transaction; it only guards
+    // against casual farming, not a determined attacker (the IP is spoofable —
+    // see clientIp), so it does not need transactional precision.
     const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const recentFromIp = await db
       .collection(COLLECTION)
       .where("ip", "==", ip)
       .where("created_at", ">=", oneDayAgo)
       .get();
-
     if (recentFromIp.size >= MAX_REGISTRATIONS_PER_IP) {
       return json(res, 429, { error: "too_many_registrations" });
     }
 
-    const key = generateKey();
-    await db.collection(COLLECTION).add({
-      key,
-      email,
-      ip,
-      credits_remaining: FREE_CREDITS,
-      credits_total: FREE_CREDITS,
-      created_at: FieldValue.serverTimestamp(),
-      last_used_at: null,
-    });
+    // Check-and-create in one transaction so two concurrent requests for the
+    // same email cannot both create a license (which would hand out 30 free
+    // credits instead of 15).
+    let created;
+    try {
+      created = await db.runTransaction(async (t) => {
+        const existing = await t.get(
+          db.collection(COLLECTION).where("email", "==", email.value).limit(1)
+        );
+        if (!existing.empty) return { alreadyRegistered: true };
 
-    json(res, 200, { success: true, key, credits: FREE_CREDITS });
+        const key = generateKey();
+        const ref = db.collection(COLLECTION).doc();
+        t.create(ref, {
+          key,
+          email: email.value,
+          ip,
+          credits_remaining: FREE_CREDITS,
+          credits_total: FREE_CREDITS,
+          created_at: FieldValue.serverTimestamp(),
+          last_used_at: null,
+        });
+        // The key is returned only to the caller that just created it — never
+        // to a lookup of a pre-existing email (see the 409 below), which would
+        // let anyone with a list of emails harvest other people's keys.
+        return { key };
+      });
+    } catch (e) {
+      // t.create throws on an id collision (astronomically unlikely with an
+      // auto id) — treat as a transient failure the client can retry.
+      return json(res, 503, { error: "please_retry" });
+    }
+
+    if (created.alreadyRegistered) {
+      return json(res, 409, {
+        error: "already_registered",
+        message: "A key was already sent to this email",
+      });
+    }
+
+    return json(res, 200, { success: true, key: created.key, credits: FREE_CREDITS });
   }
 );
 
@@ -85,12 +98,12 @@ exports.checkCredit = onRequest(
     if (req.method !== "POST")
       return json(res, 405, { error: "method_not_allowed" });
 
-    const key = (req.body.key || "").toString().trim();
-    if (!key) return json(res, 400, { error: "missing_key" });
+    const key = parseKey(req.body.key);
+    if (key.error) return json(res, key.error === "missing_key" ? 400 : 404, { error: key.error });
 
     const snap = await db
       .collection(COLLECTION)
-      .where("key", "==", key)
+      .where("key", "==", key.value)
       .limit(1)
       .get();
     if (snap.empty) return json(res, 404, { error: "invalid_key" });
@@ -110,13 +123,15 @@ exports.useCredit = onRequest(
     if (req.method !== "POST")
       return json(res, 405, { error: "method_not_allowed" });
 
-    const key = (req.body.key || "").toString().trim();
-    if (!key) return json(res, 400, { error: "missing_key" });
-    const reservationCode = (req.body.reservation_code || "").toString().trim();
+    const key = parseKey(req.body.key);
+    if (key.error) return json(res, key.error === "missing_key" ? 400 : 404, { error: key.error });
+
+    const reservationCode = parseReservationCode(req.body.reservation_code);
+    if (reservationCode.error) return json(res, 400, { error: reservationCode.error });
 
     const snap = await db
       .collection(COLLECTION)
-      .where("key", "==", key)
+      .where("key", "==", key.value)
       .limit(1)
       .get();
     if (snap.empty) return json(res, 404, { error: "invalid_key" });
@@ -137,7 +152,7 @@ exports.useCredit = onRequest(
 
       // Log usage for audit trail
       await docRef.collection("usage").add({
-        reservation_code: reservationCode || null,
+        reservation_code: reservationCode.value,
         credits_after: remaining,
         used_at: FieldValue.serverTimestamp(),
       });
@@ -146,7 +161,8 @@ exports.useCredit = onRequest(
     } catch (e) {
       if (e.message === "no_credits")
         return json(res, 402, { error: "no_credits", remaining: 0 });
-      throw e;
+      console.error("[useCredit] transaction failed:", e);
+      return json(res, 500, { error: "internal" });
     }
   }
 );

@@ -7,6 +7,7 @@ const BATCH_STATE_KEY = STORAGE.batchState;
 const SETTINGS_KEY = STORAGE.settings;
 
 const MAX_RETRIES = 1;
+const KEEPALIVE_ALARM = "gbnb-keepalive";
 
 // Grouped so the test suite can collapse them. Airbnb renders the detail page
 // well after the load event, hence the waits either side of the capture.
@@ -18,24 +19,34 @@ const TIMING = {
   pageLoadTimeout: 15000,
 };
 
+// abortRequested is read by handlePrintToPDF to interrupt a reservation mid-way.
 let abortRequested = false;
-// Guards against a second batch being started from a reopened popup while one
-// is still running: two batches would fight over tabs and the debugger.
-let batchRunning = false;
+// True only while runJob's loop is executing in THIS worker instance. Distinct
+// from the job's persisted "running" flag, which outlives the worker: MV3 tears
+// down idle workers, so the flag can say "running" when nothing is.
+let jobRunning = false;
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(SETTINGS_KEY);
   return { ...DEFAULT_SETTINGS, ...(stored[SETTINGS_KEY] || {}) };
 }
 
-// The popup is a transient page: it dies whenever the user clicks away, taking
-// any in-memory progress with it. Mirroring progress into storage lets a
-// reopened popup rejoin a batch that is still running in this worker.
-async function setBatchState(patch) {
+// --- The batch as a persisted, resumable job ---
+//
+// A long run (hundreds of reservations, tens of minutes) will outlive the
+// service worker: MV3 stops idle workers, and Chrome may reclaim one mid-batch.
+// So the batch is not an in-memory loop — it is a job in storage that any worker
+// instance can pick up and continue. Each reservation records whether it was
+// downloaded and whether it was billed, so resuming never re-downloads a file
+// and, above all, never bills a reservation twice.
+
+async function loadJob() {
   const stored = await chrome.storage.local.get(BATCH_STATE_KEY);
-  const next = { ...(stored[BATCH_STATE_KEY] || {}), ...patch };
-  await chrome.storage.local.set({ [BATCH_STATE_KEY]: next });
-  return next;
+  return stored[BATCH_STATE_KEY] || null;
+}
+
+async function saveJob(job) {
+  await chrome.storage.local.set({ [BATCH_STATE_KEY]: job });
 }
 
 async function useCredit(reservationCode) {
@@ -54,165 +65,259 @@ async function useCredit(reservationCode) {
   return data.remaining;
 }
 
+// Keep the worker alive during a batch, and — if it is torn down anyway — wake
+// it to resume. 0.5 min is the shortest period chrome.alarms allows; each firing
+// resets the idle timer and re-enters runJob (a no-op if already running).
+function startKeepAlive() {
+  chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+}
+function stopKeepAlive() {
+  chrome.alarms.clear(KEEPALIVE_ALARM);
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === KEEPALIVE_ALARM) runJob();
+});
+
+async function startBatch(codes, domain) {
+  const capped = codes.slice(0, MAX_BATCH_SIZE);
+  const settings = await getSettings();
+  const job = {
+    running: true,
+    codes: capped,
+    domain,
+    settings,
+    cursor: 0,
+    // code -> { downloaded, success, files, error, billed }
+    done: {},
+    creditFailures: [],
+    total: capped.length,
+    aborted: false,
+    finishedAt: null,
+    seen: false,
+    // Popup-facing progress fields, kept in sync as the job advances.
+    current: 0,
+    code: null,
+    succeeded: 0,
+    failed: 0,
+    errors: [],
+  };
+  await saveJob(job);
+  startKeepAlive();
+}
+
+function countSucceeded(job) {
+  return Object.values(job.done).filter((e) => e.success).length;
+}
+function countFailed(job) {
+  return Object.values(job.done).filter((e) => !e.success).length;
+}
+function collectErrors(job) {
+  return Object.entries(job.done)
+    .filter(([, e]) => !e.success)
+    .map(([code, e]) => `${code}: ${e.error}`);
+}
+
+// Download one reservation with a single retry, translating an abort into a
+// clean stop rather than a burned retry.
+async function downloadWithRetry(code, domain, settings) {
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      return await handlePrintToPDF(code, domain, settings);
+    } catch (err) {
+      if (err.message === "aborted") return { success: false, error: "cancelled", aborted: true };
+      if (attempt < MAX_RETRIES) {
+        console.log(`[GetBnBInvoice] Retry ${attempt + 1} for ${code}: ${err.message}`);
+        await sleep(TIMING.beforeRetry);
+      } else {
+        return { success: false, error: err.message };
+      }
+    }
+  }
+}
+
+// The single place the job advances. Guarded so only one loop runs per worker;
+// safe to call from startBatch, the keep-alive alarm, a status query, or worker
+// startup — extra calls return immediately.
+async function runJob() {
+  if (jobRunning) return;
+  jobRunning = true;
+  try {
+    let job = await loadJob();
+    if (!job || !job.running) return;
+    abortRequested = Boolean(job.aborted);
+
+    while (job.cursor < job.codes.length) {
+      // Re-read each iteration: abort may have been set by a message, or another
+      // field changed, since the last write.
+      job = await loadJob();
+      if (!job || !job.running) return;
+
+      if (job.aborted || abortRequested) {
+        await finish(job, { cancelled: true });
+        return;
+      }
+
+      const code = job.codes[job.cursor];
+      const entry = job.done[code];
+
+      // Fully processed already (billed, or a terminal download failure): skip.
+      // This is what makes a resume safe — no re-download, no second charge.
+      if (entry && (entry.billed === true || entry.success === false)) {
+        job.cursor++;
+        await saveJob(job);
+        continue;
+      }
+
+      notifyPopup({ action: "progress", current: job.cursor + 1, total: job.total, code, status: "downloading" });
+      job.current = job.cursor + 1;
+      job.code = code;
+      await saveJob(job);
+
+      // If a prior worker downloaded this but died before billing, the files
+      // exist — reuse them and retry only the billing.
+      let result;
+      if (entry && entry.downloaded) {
+        result = { success: entry.success, files: entry.files, error: entry.error };
+      } else {
+        result = await downloadWithRetry(code, job.domain, job.settings);
+        job.done[code] = {
+          downloaded: true,
+          success: result.success,
+          files: result.files || [],
+          error: result.error,
+          billed: false,
+        };
+        await saveJob(job);
+        // An abort surfaced from inside the download: stop the whole batch.
+        if (result.aborted) {
+          await finish(job, { cancelled: true });
+          return;
+        }
+      }
+
+      if (result.success) {
+        try {
+          const remaining = await useCredit(code);
+          job.done[code].billed = true;
+          await saveJob(job);
+          notifyPopup({ action: "creditUpdate", remaining });
+        } catch (creditErr) {
+          if (creditErr.message === "no_credits") {
+            // The file is already downloaded, so let the user keep it, but stop
+            // rather than hand out the rest for free.
+            job.done[code].billed = true; // do not retry this one on resume
+            await saveJob(job);
+            await finish(job, { outOfCredits: true });
+            return;
+          }
+          // A hard billing failure: the user keeps the file but nobody is
+          // charged. Record it, and mark billed so a resume does not loop
+          // retrying it forever.
+          console.warn(`[GetBnBInvoice] Credit deduction failed for ${code}: ${creditErr.message}`);
+          job.creditFailures.push(`${code}: ${creditErr.message}`);
+          job.done[code].billed = true;
+          await saveJob(job);
+        }
+      }
+
+      job.succeeded = countSucceeded(job);
+      job.failed = countFailed(job);
+      job.cursor++;
+      await saveJob(job);
+
+      if (job.cursor < job.codes.length) await sleep(TIMING.betweenReservations);
+    }
+
+    await finish(job, {});
+  } finally {
+    jobRunning = false;
+  }
+}
+
+async function finish(job, { cancelled = false, outOfCredits = false } = {}) {
+  job.running = false;
+  job.finishedAt = Date.now();
+  job.aborted = cancelled;
+  job.succeeded = countSucceeded(job);
+  job.failed = countFailed(job);
+  job.errors = collectErrors(job);
+
+  const summary = {
+    total: job.total,
+    succeeded: job.succeeded,
+    failed: job.failed,
+    errors: job.errors,
+    creditFailures: job.creditFailures,
+    cancelled,
+  };
+  if (outOfCredits) {
+    summary.error = `Out of credits after ${job.cursor + 1} of ${job.total} reservations`;
+    job.error = summary.error;
+  }
+
+  await saveJob(job);
+  stopKeepAlive();
+  notifyPopup({ action: "batchComplete", ...summary });
+
+  if (job.creditFailures.length) {
+    console.warn(
+      `[GetBnBInvoice] ${job.creditFailures.length} of ${job.total} downloads were not billed:`,
+      job.creditFailures
+    );
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "batchDownload") {
-    if (batchRunning) {
-      sendResponse({ success: false, error: "A download is already running" });
-      return true;
-    }
-    abortRequested = false;
-    batchRunning = true;
-    handleBatchDownload(message.codes, message.domain)
-      .then(result => sendResponse(result))
-      .catch(err => sendResponse({ success: false, error: err.message }))
-      .finally(() => { batchRunning = false; });
+    (async () => {
+      const job = await loadJob();
+      if (job && job.running) {
+        sendResponse({ success: false, error: "A download is already running" });
+        return;
+      }
+      abortRequested = false;
+      await startBatch(message.codes, message.domain);
+      // Fire and forget: progress and completion reach the popup via messages,
+      // and the job survives this response.
+      runJob();
+      sendResponse({ success: true, started: true });
+    })();
     return true;
   }
   if (message.action === "abortBatch") {
-    abortRequested = true;
-    sendResponse({ success: true });
+    (async () => {
+      abortRequested = true;
+      const job = await loadJob();
+      if (job && job.running) {
+        job.aborted = true;
+        await saveJob(job);
+      }
+      sendResponse({ success: true });
+    })();
     return true;
   }
-  // The popup asks this instead of trusting the stored flag: if the worker was
-  // restarted mid-batch, the storage still says "running" but nothing is.
   if (message.action === "batchStatus") {
-    sendResponse({ running: batchRunning });
+    (async () => {
+      const job = await loadJob();
+      const active = Boolean(job && job.running);
+      // Opening the popup also nudges a resume if the worker was restarted.
+      if (active && !jobRunning) runJob();
+      sendResponse({ running: active });
+    })();
     return true;
   }
   return false;
 });
 
-// --- Batch download ---
-
-async function handleBatchDownload(codes, domain) {
-  if (codes.length > MAX_BATCH_SIZE) {
-    codes = codes.slice(0, MAX_BATCH_SIZE);
+// On worker startup, resume a job a torn-down instance left running.
+(async () => {
+  const job = await loadJob();
+  if (job && job.running) {
+    startKeepAlive();
+    runJob();
   }
-
-  const settings = await getSettings();
-  const total = codes.length;
-  const results = [];
-  const creditFailures = [];
-
-  await chrome.storage.local.set({
-    [BATCH_STATE_KEY]: {
-      running: true,
-      total,
-      current: 0,
-      code: null,
-      succeeded: 0,
-      failed: 0,
-      errors: [],
-    },
-  });
-
-  for (let i = 0; i < total; i++) {
-    const code = codes[i];
-
-    if (abortRequested) {
-      console.log(`[GetBnBInvoice] Batch aborted at reservation ${i + 1} of ${total}`);
-      notifyPopup({ action: "progress", current: i, total, code, status: "cancelled" });
-      break;
-    }
-
-    notifyPopup({
-      action: "progress",
-      current: i + 1,
-      total,
-      code,
-      status: "downloading",
-    });
-    await setBatchState({ current: i + 1, code });
-
-    // Try with retry
-    let result;
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      try {
-        result = await handlePrintToPDF(code, domain, settings);
-        break;
-      } catch (err) {
-        // A cancel mid-reservation should stop now, not burn the retry redoing
-        // work the user asked to abandon.
-        if (err.message === "aborted") {
-          result = { success: false, error: "cancelled" };
-          break;
-        }
-        if (attempt < MAX_RETRIES) {
-          console.log(`[GetBnBInvoice] Retry ${attempt + 1} for ${code}: ${err.message}`);
-          await sleep(TIMING.beforeRetry);
-        } else {
-          result = { success: false, error: err.message };
-        }
-      }
-    }
-
-    // Deduct credit only after successful download
-    if (result.success) {
-      try {
-        const remaining = await useCredit(code);
-        notifyPopup({ action: "creditUpdate", remaining });
-      } catch (creditErr) {
-        if (creditErr.message === "no_credits") {
-          // The file was already downloaded, so let the user keep it, but stop
-          // here rather than handing out the rest for free.
-          results.push({ code, ...result });
-          const summary = {
-            total: results.length,
-            succeeded: results.filter((r) => r.success).length,
-            failed: results.filter((r) => !r.success).length,
-            errors: results.filter((r) => !r.success).map((r) => `${r.code}: ${r.error}`),
-            creditFailures,
-            error: `Out of credits after ${i + 1} of ${total} reservations`,
-          };
-          notifyPopup({ action: "batchComplete", ...summary });
-          await setBatchState({ running: false, finishedAt: Date.now(), ...summary });
-          // Return the same shape as the normal path: the caller should not have
-          // to guess why a batch stopped early.
-          return { success: true, ...summary, results };
-        }
-        // The download already happened, so the user keeps the file — but a
-        // silent failure here means credits are consumed by nobody. Record it
-        // so the run reports it instead of swallowing it.
-        console.warn(`[GetBnBInvoice] Credit deduction failed for ${code}: ${creditErr.message}`);
-        creditFailures.push(`${code}: ${creditErr.message}`);
-      }
-    }
-    results.push({ code, ...result });
-
-    await setBatchState({
-      succeeded: results.filter(r => r.success).length,
-      failed: results.filter(r => !r.success).length,
-      creditFailures: creditFailures.length,
-    });
-
-    // Delay between reservations (except after the last one)
-    if (i < total - 1) {
-      await sleep(TIMING.betweenReservations);
-    }
-  }
-
-  const succeeded = results.filter(r => r.success).length;
-  const failed = results.filter(r => !r.success).length;
-  const summary = {
-    total: results.length,
-    succeeded,
-    failed,
-    errors: results.filter(r => !r.success).map(r => `${r.code}: ${r.error}`),
-    creditFailures,
-    cancelled: abortRequested,
-  };
-  if (creditFailures.length) {
-    console.warn(
-      `[GetBnBInvoice] ${creditFailures.length} of ${results.length} downloads were not billed:`,
-      creditFailures
-    );
-  }
-
-  notifyPopup({ action: "batchComplete", ...summary });
-  await setBatchState({ running: false, finishedAt: Date.now(), ...summary });
-
-  return { success: true, ...summary, results };
-}
+})();
 
 // --- Single reservation download ---
 
@@ -379,7 +484,21 @@ function sleep(ms) {
 // Exposed for the test suite; `module` does not exist in a service worker.
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
-    handleBatchDownload, handlePrintToPDF, getSettings, TIMING,
+    startBatch,
+    runJob,
+    loadJob,
+    saveJob,
+    handlePrintToPDF,
+    getSettings,
+    TIMING,
+    // Run a batch to completion and hand back the final job — the awaitable
+    // path tests use in place of the fire-and-forget message handler.
+    __runBatch: async (codes, domain) => {
+      abortRequested = false;
+      await startBatch(codes, domain);
+      await runJob();
+      return loadJob();
+    },
     __abort: () => { abortRequested = true; },
   };
 }

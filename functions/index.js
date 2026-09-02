@@ -33,23 +33,11 @@ exports.register = onRequest(
     if (email.error) return json(res, 400, { error: email.error });
 
     const ip = clientIp(req);
+    const oneDayAgoMs = Date.now() - 24 * 60 * 60 * 1000;
 
-    // Best-effort per-IP throttle. Read outside the transaction; it only guards
-    // against casual farming, not a determined attacker (the IP is spoofable —
-    // see clientIp), so it does not need transactional precision.
-    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const recentFromIp = await db
-      .collection(COLLECTION)
-      .where("ip", "==", ip)
-      .where("created_at", ">=", oneDayAgo)
-      .get();
-    if (recentFromIp.size >= MAX_REGISTRATIONS_PER_IP) {
-      return json(res, 429, { error: "too_many_registrations" });
-    }
-
-    // Check-and-create in one transaction so two concurrent requests for the
-    // same email cannot both create a license (which would hand out 30 free
-    // credits instead of 15).
+    // Everything in one transaction so two concurrent requests for the same
+    // email cannot both create a license (30 free credits instead of 15). All
+    // reads happen before the write, as Firestore transactions require.
     let created;
     try {
       created = await db.runTransaction(async (t) => {
@@ -57,6 +45,19 @@ exports.register = onRequest(
           db.collection(COLLECTION).where("email", "==", email.value).limit(1)
         );
         if (!existing.empty) return { alreadyRegistered: true };
+
+        // Per-IP throttle, but only when we are actually about to create — an
+        // already-registered email never reaches here. Query by ip equality
+        // alone (a single-field index Firestore maintains automatically) and
+        // filter the 24h window in code, so no composite index is needed. The
+        // cap is best-effort: the IP is client-supplied and spoofable (see
+        // clientIp), so this only slows casual farming.
+        const fromIp = await t.get(db.collection(COLLECTION).where("ip", "==", ip));
+        const recent = fromIp.docs.filter((d) => {
+          const ts = d.get("created_at");
+          return ts && typeof ts.toMillis === "function" && ts.toMillis() >= oneDayAgoMs;
+        });
+        if (recent.length >= MAX_REGISTRATIONS_PER_IP) return { rateLimited: true };
 
         const key = generateKey();
         const ref = db.collection(COLLECTION).doc();
@@ -75,8 +76,7 @@ exports.register = onRequest(
         return { key };
       });
     } catch (e) {
-      // t.create throws on an id collision (astronomically unlikely with an
-      // auto id) — treat as a transient failure the client can retry.
+      console.error("[register] transaction failed:", e);
       return json(res, 503, { error: "please_retry" });
     }
 
@@ -85,6 +85,9 @@ exports.register = onRequest(
         error: "already_registered",
         message: "A key was already sent to this email",
       });
+    }
+    if (created.rateLimited) {
+      return json(res, 429, { error: "too_many_registrations" });
     }
 
     return json(res, 200, { success: true, key: created.key, credits: FREE_CREDITS });
